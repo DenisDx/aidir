@@ -16,6 +16,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -32,6 +34,7 @@ from core.settings.documents import (  # noqa: E402
 )
 from core.settings.facade import dotted_to_pointer, pointer_to_dotted, value_to_text  # noqa: E402
 from core.settings.runtime import (  # noqa: E402
+    SettingsError,
     SettingsRuntime,
     build_resolver,
     read_dotenv,
@@ -721,6 +724,36 @@ class RuntimeTests(unittest.TestCase):
         runtime = SettingsRuntime().build()
         self.assertEqual(runtime.worker_document("tool", "web_search"), "worker:tool:web_search")
         self.assertIsNone(runtime.worker_document("tool", "does_not_exist"))
+
+    def test_refresh_publishes_only_a_complete_generation(self):
+        runtime = SettingsRuntime.__new__(SettingsRuntime)
+        runtime.service = SimpleNamespace(
+            documents={"main": object(), "worker:tool:x": object()}
+        )
+        runtime._effective = {"main": {"old": True}}
+        runtime._bind_callbacks = lambda: None
+        runtime.load = Mock(
+            side_effect=[
+                SimpleNamespace(effective={"new": True}),
+                SettingsError("invalid worker document"),
+            ]
+        )
+        with self.assertRaisesRegex(SettingsError, "invalid worker"):
+            runtime.refresh()
+        self.assertEqual(runtime._effective, {"main": {"old": True}})
+
+    def test_after_save_does_not_publish_the_saved_revision_as_applied(self):
+        runtime = SettingsRuntime.__new__(SettingsRuntime)
+        runtime._effective = {"main": {"listeners": [21434]}}
+        runtime.service = SimpleNamespace(documents={"main": object()})
+        runtime.load = Mock(return_value=SimpleNamespace(
+            effective={"listeners": [21435]}
+        ))
+
+        runtime._on_after_save({}, {}, {"document": "main"})
+
+        self.assertEqual(runtime.effective("main"), {"listeners": [21434]})
+        runtime.load.assert_not_called()
 
 
 if __name__ == "__main__":

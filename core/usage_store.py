@@ -837,55 +837,121 @@ class UsageStore:
 
     # ── Reading ─────────────────────────────────────────────────────────────
 
-    def _table_for_range(self, start: datetime, end: datetime) -> str:
-        """Return the aggregate table that answers a time range."""
-        span = (end - start).total_seconds()
-        if span <= 3 * 24 * 3600:
-            return "usage_hourly"
-        if span <= 120 * 24 * 3600:
-            return "usage_daily"
-        return "usage_monthly"
+    @staticmethod
+    def _bucket_window(table: str, bucket_start: str) -> tuple[datetime, datetime]:
+        """Return the half-open UTC interval represented by one aggregate row."""
+        start = datetime.fromisoformat(bucket_start)
+        if table == "usage_monthly":
+            if start.month == 12:
+                end = start.replace(year=start.year + 1, month=1)
+            else:
+                end = start.replace(month=start.month + 1)
+        elif table == "usage_daily":
+            end = start + timedelta(days=1)
+        else:
+            end = start + timedelta(hours=1)
+        return start, end
 
-    def _query_rows(
+    @staticmethod
+    def _bucket_floor(table: str, moment: datetime) -> datetime:
+        """Return the start of the bucket containing a moment."""
+        moment = moment.astimezone(timezone.utc)
+        if table == "usage_monthly":
+            return moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if table == "usage_daily":
+            return moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        return moment.replace(minute=0, second=0, microsecond=0)
+
+    def _aggregate_rows(
         self,
-        table: str,
         start: datetime,
         end: datetime,
         *,
         provider_id: str = "",
         model_id: str = "",
         model_kind: str = "",
-    ) -> list[sqlite3.Row]:
-        """Return the aggregate rows of a time range."""
-        connection = self._connection
-        if connection is None:
-            return []
-        clauses = ["bucket_start >= ?", "bucket_start < ?"]
-        params: list[Any] = [start.isoformat(), end.isoformat()]
-        if provider_id:
-            clauses.append("provider_id = ?")
-            params.append(provider_id)
-        if model_id:
-            clauses.append("model_id = ?")
-            params.append(model_id)
-        if model_kind:
-            clauses.append("model_kind = ?")
-            params.append(model_kind)
-        try:
-            with self._lock:
-                return list(
-                    connection.execute(
+    ) -> list[dict[str, Any]]:
+        """Select non-overlapping aggregate rows that cover a time range.
+
+        A rolled-up daily or monthly row replaces its hourly children when the
+        complete coarser bucket is inside the request. Boundary buckets prefer
+        hourly data and fall back to the coarser row when retention removed the
+        finer granularity.
+        """
+        identity_columns = (
+            "provider_id", "model_id", "model_alias", "model_kind",
+            "protocol", "request_kind", "status_group",
+        )
+        selected: list[
+            tuple[tuple[Any, ...], dict[str, Any], datetime, datetime]
+        ] = []
+        for table in ("usage_hourly", "usage_daily", "usage_monthly"):
+            floor = self._bucket_floor(table, start)
+            clauses = ["bucket_start >= ?", "bucket_start < ?"]
+            params: list[Any] = [floor.isoformat(), end.isoformat()]
+            if provider_id:
+                clauses.append("provider_id = ?")
+                params.append(provider_id)
+            if model_id:
+                clauses.append("model_id = ?")
+                params.append(model_id)
+            if model_kind:
+                clauses.append("model_kind = ?")
+                params.append(model_kind)
+            try:
+                with self._lock:
+                    rows = self._connection.execute(
                         f"SELECT * FROM {table} WHERE {' AND '.join(clauses)}",
                         params,
-                    ).fetchall()
+                    ).fetchall() if self._connection is not None else []
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                item = dict(row)
+                bucket_start, bucket_end = self._bucket_window(
+                    table, str(item["bucket_start"])
                 )
-        except sqlite3.Error:
-            return []
+                if bucket_end <= start or bucket_start >= end:
+                    continue
+                identity = tuple(item.get(name) for name in identity_columns)
+                item["_source_table"] = table
+                overlaps = [
+                    entry
+                    for entry in selected
+                    if entry[0] == identity
+                    and bucket_start < entry[3]
+                    and bucket_end > entry[2]
+                ]
+                fully_inside = bucket_start >= start and bucket_end <= end
+                if table != "usage_hourly":
+                    if overlaps and not fully_inside:
+                        continue
+                    if fully_inside:
+                        selected = [
+                            entry
+                            for entry in selected
+                            if entry not in overlaps
+                        ]
+                elif overlaps:
+                    continue
+                selected.append((identity, item, bucket_start, bucket_end))
+        return [entry[1] for entry in selected]
+
+    @staticmethod
+    def _rows_granularity(rows: list[dict[str, Any]]) -> str:
+        """Describe the aggregate source set used by a response."""
+        names = {
+            str(row.get("_source_table") or "").removeprefix("usage_")
+            for row in rows
+            if row.get("_source_table")
+        }
+        if not names:
+            return "none"
+        return next(iter(names)) if len(names) == 1 else "mixed"
 
     def summary(self, start: datetime, end: datetime, *, scope: str = "all") -> dict[str, Any]:
         """Return the totals of a time range."""
-        table = self._table_for_range(start, end)
-        rows = self._query_rows(table, start, end, model_kind="concrete")
+        rows = self._aggregate_rows(start, end, model_kind="concrete")
         totals = {name: 0 for name in _AGG_COUNTERS}
         for row in rows:
             for name in _AGG_COUNTERS:
@@ -897,7 +963,7 @@ class UsageStore:
         return {
             "from": start.isoformat(),
             "to": end.isoformat(),
-            "granularity": table.removeprefix("usage_"),
+            "granularity": self._rows_granularity(rows),
             "scope": scope,
             "calls": calls,
             "totals": totals,
@@ -906,8 +972,7 @@ class UsageStore:
 
     def model_rows(self, start: datetime, end: datetime, *, scope: str = "all") -> list[dict[str, Any]]:
         """Return one aggregated row per model of a time range."""
-        table = self._table_for_range(start, end)
-        rows = self._query_rows(table, start, end)
+        rows = self._aggregate_rows(start, end)
         merged: dict[tuple[str, str, str], dict[str, Any]] = {}
         for row in rows:
             kind = str(row["model_kind"] or "concrete")
@@ -994,10 +1059,8 @@ class UsageStore:
 
     def series(self, start: datetime, end: datetime, *, interval: str = "hour") -> list[dict[str, Any]]:
         """Return the usage of every non-empty bucket of a time range."""
-        table = "usage_hourly" if interval == "hour" else (
-            "usage_daily" if interval == "day" else "usage_monthly"
-        )
-        rows = self._query_rows(table, start, end)
+        del interval  # Source granularity may change as older buckets are rolled up.
+        rows = self._aggregate_rows(start, end, model_kind="concrete")
         buckets: dict[str, dict[str, Any]] = {}
         for row in rows:
             bucket = str(row["bucket_start"] or "")
@@ -1093,8 +1156,7 @@ class UsageStore:
 
     def allowance_rows(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
         """Return the provider-reported allowance of a time range."""
-        table = self._table_for_range(start, end)
-        rows = self._query_rows(table, start, end, model_kind="concrete")
+        rows = self._aggregate_rows(start, end, model_kind="concrete")
         merged: dict[str, dict[str, Any]] = {}
         for row in rows:
             provider = str(row["provider_id"] or "")
@@ -1142,8 +1204,9 @@ class UsageStore:
         if connection is None:
             return {"days": 0, "months": 0, "deleted_hourly": 0, "deleted_daily": 0}
         moment = now or _utc_now()
-        local = moment.astimezone(self._tz)
-        today = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        today = moment.astimezone(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         closed_days = 0
         closed_months = 0
 
@@ -1336,8 +1399,9 @@ class UsageStore:
 
     def _apply_retention(self, connection: sqlite3.Connection, moment: datetime) -> dict[str, int]:
         """Delete the rows that fell out of the retention windows."""
-        local = moment.astimezone(self._tz)
-        today = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        today = moment.astimezone(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         hourly_cutoff = today - timedelta(days=self.hourly_days)
         daily_cutoff = (today - timedelta(days=int(self.daily_months * 30.4))).replace(day=1)
         deleted_hourly = connection.execute(

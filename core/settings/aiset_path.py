@@ -83,6 +83,19 @@ def _discard_cached_aiset() -> None:
         del sys.modules[name]
 
 
+def _loaded_from_checkout() -> bool:
+    """Return whether the cached package comes from the pinned checkout."""
+    module = sys.modules.get("aiset")
+    origin = getattr(module, "__file__", None)
+    if not origin:
+        return False
+    try:
+        Path(origin).resolve().relative_to(AISET_SRC.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _library_error() -> str | None:
     """The first import failure, or None when every required module loads.
 
@@ -104,15 +117,12 @@ def ensure_aiset_importable() -> Path | None:
     Returns the path added to `sys.path`, or None when an installed package
     already provides it and nothing had to be added.
     """
-    if _library_error() is None:
-        return None
     if (AISET_SRC / "aiset").is_dir():
-        # A directory is enough: the package may legitimately have no
-        # `__init__.py` and load as a namespace package. What matters is that
-        # its modules import, which is checked immediately below.
+        if _loaded_from_checkout() and _library_error() is None:
+            return None
         entry = str(AISET_SRC)
-        if entry not in sys.path:
-            sys.path.insert(0, entry)
+        sys.path[:] = [item for item in sys.path if item != entry]
+        sys.path.insert(0, entry)
         _discard_cached_aiset()
         error = _library_error()
         if error is None:
@@ -120,4 +130,6 @@ def ensure_aiset_importable() -> Path | None:
         raise ModuleNotFoundError(
             f"{INCOMPLETE_AISET}\n\nUnderlying error: {error}", name="aiset"
         )
+    if _library_error() is None:
+        return None
     raise ModuleNotFoundError(MISSING_AISET, name="aiset")

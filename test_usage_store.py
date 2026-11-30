@@ -234,6 +234,30 @@ class TestAggregates(UsageStoreTestCase):
         self.assertEqual(self.store.model_rows(start, end), [])
         self.assertEqual(self.store.series(start, end), [])
 
+    def test_series_counts_concrete_calls_not_smart_aliases(self) -> None:
+        """A smart alias is a projection, not a second concrete call."""
+        self.store.record_call(
+            _event(alias_provider_id="smart", alias_model_id="fast")
+        )
+        start, end = self._window()
+        self.assertEqual(self.store.summary(start, end)["calls"], 1)
+        self.assertEqual(sum(row["calls"] for row in self.store.series(start, end)), 1)
+        kinds = {row["model_kind"] for row in self.store.model_rows(start, end)}
+        self.assertEqual(kinds, {"concrete", "smart"})
+
+    def test_partial_hour_boundaries_count_the_aggregate_bucket_once(self) -> None:
+        """A range inside an hour does not duplicate its concrete row."""
+        self.store.record_call(_event())
+        current_hour = datetime.now(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        start = current_hour + timedelta(minutes=10)
+        end = current_hour + timedelta(minutes=50)
+        self.assertEqual(self.store.summary(start, end)["calls"], 1)
+        self.assertEqual(
+            sum(row["calls"] for row in self.store.series(start, end)), 1
+        )
+
 
 class TestRollup(UsageStoreTestCase):
     """Verify the daily and monthly rollup."""
@@ -279,6 +303,77 @@ class TestRollup(UsageStoreTestCase):
         )
         self.store.rollup()
         self.assertEqual(self.store.debug_dump()["hourly"], 0)
+
+    def test_mixed_hourly_and_daily_rows_are_not_counted_twice(self) -> None:
+        """A range spanning an unfinished day and a rolled-up day stays exact."""
+        now = datetime.now(timezone.utc)
+        yesterday = (now - timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        self.store.record_call(_event(usage_event_id="old:1"))
+        old_hour = now.replace(minute=0, second=0, microsecond=0)
+        self.store._connection.execute(
+            "UPDATE usage_hourly SET bucket_start = ? WHERE bucket_start = ?",
+            (yesterday.isoformat(), old_hour.isoformat()),
+        )
+        self.store.rollup()
+        self.store.record_call(_event(usage_event_id="new:1"))
+        start = (now - timedelta(days=2)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        end = (now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+
+        summary = self.store.summary(start, end)
+        models = self.store.model_rows(start, end)
+        series = self.store.series(start, end, interval="day")
+        self.assertEqual(summary["calls"], 2)
+        self.assertEqual(summary["granularity"], "mixed")
+        self.assertEqual(sum(row["calls"] for row in models), 2)
+        self.assertEqual(sum(row["calls"] for row in series), 2)
+
+    def test_non_utc_day_boundary_uses_hourly_edges(self) -> None:
+        """Calendar boundaries converted to UTC do not lose the edge hours."""
+        from zoneinfo import ZoneInfo
+
+        now = datetime.now(timezone.utc)
+        self.store.record_call(_event())
+        local_tz = ZoneInfo("Europe/Berlin")
+        local_midnight = now.astimezone(local_tz).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        start = local_midnight.astimezone(timezone.utc)
+        end = (local_midnight + timedelta(days=1)).astimezone(timezone.utc)
+        self.assertEqual(self.store.summary(start, end)["calls"], 1)
+
+    def test_month_boundary_uses_monthly_and_current_hour_rows_once(self) -> None:
+        """A completed month and its partial successor do not double count."""
+        now = datetime.now(timezone.utc)
+        first_of_month = now.replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        previous_month = first_of_month - timedelta(days=1)
+        old_bucket = previous_month.replace(
+            day=15, hour=12, minute=0, second=0, microsecond=0
+        )
+        self.store.record_call(_event(usage_event_id="old-month:1"))
+        current_bucket = now.replace(minute=0, second=0, microsecond=0)
+        self.store._connection.execute(
+            "UPDATE usage_hourly SET bucket_start = ? WHERE bucket_start = ?",
+            (old_bucket.isoformat(), current_bucket.isoformat()),
+        )
+        self.store.rollup(now=now)
+        self.store.record_call(_event(usage_event_id="current-month:1"))
+        end = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+        previous_start = old_bucket.replace(day=1, hour=0)
+
+        summary = self.store.summary(previous_start, end)
+        self.assertEqual(summary["calls"], 2)
+        self.assertEqual(summary["granularity"], "mixed")
+        self.assertEqual(
+            sum(row["calls"] for row in self.store.series(previous_start, end)), 2
+        )
 
 
 class TestLimits(UsageStoreTestCase):

@@ -38,6 +38,14 @@ class FakePipeline:
         self._ops.append(("zadd", key, mapping))
         return self
 
+    def sadd(self, key, *members):
+        self._ops.append(("sadd", key, members))
+        return self
+
+    def rpush(self, key, *values):
+        self._ops.append(("rpush", key, values))
+        return self
+
     def zrem(self, key, *members):
         self._ops.append(("zrem", key, members))
         return self
@@ -58,6 +66,27 @@ class FakePipeline:
         self._ops.append(("hmget", key, fields))
         return self
 
+    async def watch(self, *keys):
+        self._ops = []
+        return True
+
+    async def unwatch(self):
+        self._ops = []
+        return True
+
+    def multi(self):
+        return self
+
+    async def reset(self):
+        self._ops = []
+
+    def hgetall(self, key):
+        return self._redis.hgetall(key)
+
+    def pexpire(self, key, ttl_ms):
+        self._ops.append(("pexpire", key, ttl_ms))
+        return self
+
     async def execute(self):
         result = []
         for op in self._ops:
@@ -72,6 +101,10 @@ class FakePipeline:
                 result.append(await self._redis.set(op[1], op[2]))
             elif name == "zadd":
                 result.append(await self._redis.zadd(op[1], op[2]))
+            elif name == "sadd":
+                result.append(await self._redis.sadd(op[1], *op[2]))
+            elif name == "rpush":
+                result.append(await self._redis.rpush(op[1], *op[2]))
             elif name == "zrem":
                 result.append(await self._redis.zrem(op[1], *op[2]))
             elif name == "get":
@@ -80,6 +113,8 @@ class FakePipeline:
                 result.append(await self._redis.hget(op[1], op[2]))
             elif name == "hmget":
                 result.append(await self._redis.hmget(op[1], *op[2]))
+            elif name == "pexpire":
+                result.append(await self._redis.pexpire(op[1], op[2]))
         self._ops = []
         return result
 
@@ -91,6 +126,9 @@ class FakeRedis:
         self.hashes: dict[str, dict[str, str]] = {}
         self.strings: dict[str, str] = {}
         self.zsets: dict[str, dict[str, float]] = {}
+        self.sets: dict[str, set[str]] = {}
+        self.lists: dict[str, list[str]] = {}
+        self.expiry: dict[str, int] = {}
 
     async def hset(self, key, mapping=None, field=None, value=None):
         target = self.hashes.setdefault(key, {})
@@ -152,10 +190,70 @@ class FakeRedis:
             if key in self.zsets:
                 del self.zsets[key]
                 removed += 1
+            if key in self.sets:
+                del self.sets[key]
+                removed += 1
+            if key in self.lists:
+                del self.lists[key]
+                removed += 1
+            self.expiry.pop(key, None)
         return removed
+
+    async def pexpire(self, key, ttl_ms):
+        if ttl_ms <= 0:
+            return False
+        self.expiry[key] = int(ttl_ms)
+        return ttl_ms > 0
+
+    async def type(self, key):
+        if key in self.strings:
+            return "string"
+        if key in self.hashes:
+            return "hash"
+        if key in self.sets:
+            return "set"
+        if key in self.zsets:
+            return "zset"
+        if key in self.lists:
+            return "list"
+        return "none"
+
+    async def pttl(self, key):
+        if await self.type(key) == "none":
+            return -2
+        return self.expiry.get(key, -1)
+
+    async def smembers(self, key):
+        return set(self.sets.get(key, set()))
+
+    async def sadd(self, key, *members):
+        target = self.sets.setdefault(key, set())
+        before = len(target)
+        target.update(str(member) for member in members)
+        return len(target) - before
+
+    async def zrange(self, key, start, end, withscores=False):
+        rows = sorted(self.zsets.get(key, {}).items(), key=lambda item: item[1])
+        if withscores:
+            return rows
+        return [member for member, _ in rows]
+
+    async def lrange(self, key, start, end):
+        return list(self.lists.get(key, []))
+
+    async def rpush(self, key, *values):
+        target = self.lists.setdefault(key, [])
+        target.extend(str(value) for value in values)
+        return len(target)
 
     def pipeline(self, transaction=False):
         return FakePipeline(self)
+
+    async def ping(self):
+        return True
+
+    async def aclose(self):
+        return None
 
     async def scan(self, cursor, match="*", count=10):
         import fnmatch
@@ -282,6 +380,54 @@ class TaskStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.redis.hashes["aidir:task:running"]["payload"], '{"model":"m","messages":[]}')
         self.assertNotIn("aidir:taskbody:already", self.redis.strings)
 
+    async def test_offload_budget_counts_skipped_keys_and_preserves_page_remainder(self):
+        for index in range(120):
+            task_id = f"converted-{index:03d}"
+            self.redis.hashes[f"aidir:task:{task_id}"] = {
+                **_full_task(task_id),
+                "body_format": BODY_FORMAT_NONE,
+            }
+        self.redis.hashes["aidir:task:zz-eligible"] = _full_task("zz-eligible")
+
+        passes = 0
+        while passes < 100:
+            result = await offload_terminal_task_bodies(
+                self.redis, "aidir", limit=7
+            )
+            passes += 1
+            self.assertLessEqual(result["processed"], 7)
+            if result["offloaded"]:
+                break
+        self.assertLess(passes, 100)
+        self.assertEqual(
+            (await self.store.load("zz-eligible"))["payload"],
+            '{"model":"m","messages":[]}',
+        )
+
+    async def test_stale_offload_cannot_restore_a_deleted_task(self):
+        self.redis.hashes["aidir:task:t1"] = _full_task("t1")
+        expected = dict(self.redis.hashes["aidir:task:t1"])
+        await self.redis.delete("aidir:task:t1")
+        self.assertFalse(await self.store.offload_inline_terminal("t1", expected))
+        self.assertNotIn("aidir:task:t1", self.redis.hashes)
+        self.assertNotIn("aidir:taskbody:t1", self.redis.strings)
+
+    async def test_disabled_storage_discards_new_and_legacy_bodies(self):
+        discard = TaskStore(self.redis, "aidir", enabled=False)
+        await discard.save_terminal("new", _full_task("new"))
+        self.redis.hashes["aidir:task:old"] = _full_task("old")
+        result = await offload_terminal_task_bodies(
+            self.redis, "aidir", limit=10, enabled=False
+        )
+        self.assertEqual(result["offloaded"], 1)
+        for task_id in ("new", "old"):
+            self.assertEqual(
+                self.redis.hashes[f"aidir:task:{task_id}"]["body_format"],
+                BODY_FORMAT_NONE,
+            )
+            for field in BODY_FIELDS:
+                self.assertNotIn(field, self.redis.hashes[f"aidir:task:{task_id}"])
+
     async def test_cron_honors_zero_compression_without_losing_payload(self):
         """A compressible body stays plain JSON when the configured level is zero."""
         from unittest.mock import AsyncMock, patch
@@ -298,6 +444,56 @@ class TaskStoreTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MigrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_scan_entries_are_copied_once(self):
+        from unittest.mock import patch
+        from core import migrate_datastore
+
+        class DuplicateScan(FakeRedis):
+            async def scan(self, cursor, match="*", count=10):
+                return 0, ["source:list", "source:list"]
+
+        source = DuplicateScan()
+        dest = FakeRedis()
+        source.lists["source:list"] = ["once"]
+        with patch.object(
+            migrate_datastore, "_client", side_effect=[source, dest]
+        ):
+            result = await migrate_datastore.migrate("", 1, "", 0, "", 2, "", 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(dest.lists["source:list"], ["once"])
+
+    async def test_replaces_an_existing_list_and_matches_its_ttl(self):
+        from core.migrate_datastore import _copy_key
+
+        source = FakeRedis()
+        dest = FakeRedis()
+        source.lists["source:list"] = ["first", "second"]
+        source.expiry["source:list"] = 45000
+        dest.lists["source:list"] = ["stale", "data"]
+
+        self.assertEqual(await _copy_key(source, dest, "source:list"), "list")
+        self.assertEqual(dest.lists["source:list"], ["first", "second"])
+        self.assertEqual(dest.expiry["source:list"], 45000)
+
+    async def test_damaged_source_body_does_not_replace_destination_task(self):
+        from core.migrate_datastore import _copy_key
+
+        source = FakeRedis()
+        dest = FakeRedis()
+        source.hashes["aidir:task:t1"] = {
+            **split_task_fields(_full_task("t1"))[0],
+            "body_format": "j1",
+        }
+        await TaskStore(dest, "aidir").save_terminal("t1", _full_task("t1"))
+        destination_before = dict(dest.hashes["aidir:task:t1"])
+        body_before = dest.strings["aidir:taskbody:t1"]
+
+        with self.assertRaisesRegex(ValueError, "body key is missing"):
+            await _copy_key(source, dest, "aidir:task:t1")
+        self.assertEqual(dest.hashes["aidir:task:t1"], destination_before)
+        self.assertEqual(dest.strings["aidir:taskbody:t1"], body_before)
+
     async def test_unhandled_key_type_is_not_reported_as_copied(self):
         """A non-expired key of an unsupported type must fail the copy."""
         from unittest.mock import AsyncMock

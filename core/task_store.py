@@ -94,6 +94,22 @@ def decode_body(marker: str, text: str) -> dict[str, str]:
     return {str(name): str(value) for name, value in document.items() if isinstance(value, str)}
 
 
+def decode_body_strict(marker: str, text: str) -> dict[str, str]:
+    """Decode a split body and raise when its marker or contents are damaged."""
+    if marker == BODY_FORMAT_ZLIB:
+        raw = zlib.decompress(base64.b64decode(text.encode("ascii"), validate=True))
+        document = json.loads(raw.decode("utf-8"))
+    elif marker == BODY_FORMAT_JSON:
+        document = json.loads(text)
+    else:
+        raise ValueError(f"Unknown task body format: {marker}")
+    if not isinstance(document, dict):
+        raise ValueError("Task body is not an object")
+    if any(not isinstance(value, str) for value in document.values()):
+        raise ValueError("Task body contains a non-string field")
+    return {str(name): value for name, value in document.items()}
+
+
 def split_task_fields(full_hash: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
     """Split a flat task hash into metadata and body fields."""
     metadata: dict[str, str] = {}
@@ -151,7 +167,27 @@ class TaskStore:
                 raw.update(decode_body(marker, blob))
         return raw
 
-    async def save_terminal(self, task_id: str, full_hash: dict[str, str]) -> None:
+    async def load_strict(self, task_id: str) -> dict[str, str] | None:
+        """Load one task and raise on a missing or damaged split body."""
+        raw = await self._redis.hgetall(self.task_key(task_id))
+        if not raw:
+            return None
+        marker = str(raw.get("body_format") or "")
+        if marker and marker != BODY_FORMAT_NONE:
+            blob = await self._redis.get(self.body_key(task_id))
+            if not blob:
+                raise ValueError(f"Task {task_id} body key is missing for format {marker}")
+            raw.update(decode_body_strict(marker, blob))
+        return raw
+
+    async def save_terminal(
+        self,
+        task_id: str,
+        full_hash: dict[str, str],
+        *,
+        replace: bool = False,
+        ttl_ms: int | None = None,
+    ) -> None:
         """Persist a terminal task: metadata in the hash, bodies in one blob.
 
         Terminal tasks are the accumulation that matters. Writing the split
@@ -161,23 +197,70 @@ class TaskStore:
         metadata, body = split_task_fields(full_hash)
         if not self._enabled:
             metadata["body_format"] = BODY_FORMAT_NONE
-            pipe = self._redis.pipeline(transaction=False)
+            pipe = self._redis.pipeline(transaction=True)
+            if replace:
+                pipe.delete(self.task_key(task_id), self.body_key(task_id))
             pipe.hset(self.task_key(task_id), mapping=metadata)
             pipe.hdel(self.task_key(task_id), *BODY_FIELDS)
             pipe.delete(self.body_key(task_id))
+            if ttl_ms is not None and ttl_ms > 0:
+                pipe.pexpire(self.task_key(task_id), ttl_ms)
             await pipe.execute()
             return
 
         marker, encoded = encode_body(body, level=self._level)
         metadata["body_format"] = marker
-        pipe = self._redis.pipeline(transaction=False)
+        pipe = self._redis.pipeline(transaction=True)
+        if replace:
+            pipe.delete(self.task_key(task_id), self.body_key(task_id))
         pipe.hset(self.task_key(task_id), mapping=metadata)
         pipe.hdel(self.task_key(task_id), *BODY_FIELDS)
         if marker == BODY_FORMAT_NONE:
             pipe.delete(self.body_key(task_id))
         else:
             pipe.set(self.body_key(task_id), encoded)
+            if ttl_ms is not None and ttl_ms > 0:
+                pipe.pexpire(self.body_key(task_id), ttl_ms)
+        if ttl_ms is not None and ttl_ms > 0:
+            pipe.pexpire(self.task_key(task_id), ttl_ms)
         await pipe.execute()
+
+    async def offload_inline_terminal(
+        self, task_id: str, expected: dict[str, str]
+    ) -> bool:
+        """Atomically convert one unchanged terminal inline task."""
+        key = self.task_key(task_id)
+        pipe = self._redis.pipeline(transaction=True)
+        try:
+            await pipe.watch(key)
+            current = await pipe.hgetall(key)
+            if current != expected:
+                await pipe.unwatch()
+                return False
+            metadata, body = split_task_fields(expected)
+            if str(metadata.get("status") or "") not in (
+                "completed", "failed", "canceled"
+            ) or metadata.get("body_format"):
+                await pipe.unwatch()
+                return False
+            marker, encoded = encode_body(body, level=self._level)
+            if not self._enabled:
+                marker = BODY_FORMAT_NONE
+                encoded = ""
+            metadata["body_format"] = marker
+            pipe.multi()
+            pipe.hset(key, mapping=metadata)
+            pipe.hdel(key, *BODY_FIELDS)
+            if marker == BODY_FORMAT_NONE:
+                pipe.delete(self.body_key(task_id))
+            else:
+                pipe.set(self.body_key(task_id), encoded)
+            await pipe.execute()
+            return True
+        finally:
+            reset = getattr(pipe, "reset", None)
+            if reset is not None:
+                await reset()
 
     async def delete(self, task_id: str, *, pipe=None) -> None:
         """Delete both the metadata hash and the body blob.
@@ -280,44 +363,63 @@ async def offload_terminal_task_bodies(
         enabled=enabled,
     )
     cursor_key = f"{namespace}:cron:body_offload_cursor"
+    pending_key = f"{namespace}:cron:body_offload_pending"
     try:
         cursor = int(await redis_client.get(cursor_key) or 0)
     except Exception:
         cursor = 0
+    try:
+        pending_text = await redis_client.get(pending_key)
+        pending = json.loads(pending_text) if pending_text else []
+        if not isinstance(pending, list):
+            raise ValueError("pending list is not an array")
+        pending = [str(key) for key in pending]
+    except Exception as exc:
+        log("system", "warning", f"body offload pending state reset: {exc}")
+        pending = []
 
     processed = 0
     offloaded = 0
     skipped = 0
+    limit = max(0, int(limit))
     while processed < limit:
-        try:
-            cursor, keys = await redis_client.scan(
-                cursor, match=f"{namespace}:task:*", count=max(50, min(limit, 500))
-            )
-        except Exception as exc:
-            log("system", "warning", f"body offload scan failed: {exc}")
-            break
-        for raw_key in keys:
-            if processed >= limit:
-                break
-            key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
-            task_id = key.rsplit(":", 1)[-1]
+        if not pending:
             try:
-                status, marker = await redis_client.hmget(key, "status", "body_format")
-                marker = str(marker or "")
-                if marker or status not in ("completed", "failed", "canceled"):
-                    skipped += 1
-                    continue
-                raw = await redis_client.hgetall(key)
-                if not raw:
-                    skipped += 1
-                    continue
-                await store.save_terminal(task_id, raw)
-                offloaded += 1
+                cursor, keys = await redis_client.scan(
+                    cursor, match=f"{namespace}:task:*", count=max(50, min(limit, 500))
+                )
+                pending = [
+                    raw.decode() if isinstance(raw, bytes) else str(raw)
+                    for raw in keys
+                ]
+                if not pending and cursor == 0:
+                    break
             except Exception as exc:
-                log("system", "warning", f"body offload skipped {key}: {exc}")
+                log("system", "warning", f"body offload scan failed: {exc}")
+                break
+        key = pending.pop(0)
+        if not key:
+            continue
+        processed += 1
+        task_id = key.rsplit(":", 1)[-1]
+        try:
+            raw = await redis_client.hgetall(key)
+            if not raw:
                 skipped += 1
-            processed += 1
-        if cursor == 0:
+                continue
+            marker = str(raw.get("body_format") or "")
+            status = str(raw.get("status") or "")
+            if marker or status not in ("completed", "failed", "canceled"):
+                skipped += 1
+                continue
+            if await store.offload_inline_terminal(task_id, raw):
+                offloaded += 1
+            else:
+                skipped += 1
+        except Exception as exc:
+            log("system", "warning", f"body offload skipped {key}: {exc}")
+            skipped += 1
+        if cursor == 0 and not pending:
             break
 
     try:
@@ -325,7 +427,11 @@ async def offload_terminal_task_bodies(
             await redis_client.set(cursor_key, cursor)
         else:
             await redis_client.delete(cursor_key)
-    except Exception:
-        pass
+        if pending:
+            await redis_client.set(pending_key, json.dumps(pending, separators=(",", ":")))
+        else:
+            await redis_client.delete(pending_key)
+    except Exception as exc:
+        log("system", "warning", f"body offload progress was not saved: {exc}")
 
     return {"processed": processed, "offloaded": offloaded, "skipped": skipped, "cursor": cursor}

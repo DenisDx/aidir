@@ -26,8 +26,6 @@ from core.settings.aiset_path import ensure_aiset_importable
 
 ensure_aiset_importable()
 
-import logging  # noqa: E402
-
 from aiset.resolver import Resolver  # noqa: E402
 from aiset.service import PERMISSIONS, Principal, Service
 from aiset.store import Settings as AisetStoreSettings
@@ -44,8 +42,6 @@ TYPES_DESCRIPTOR = ROOT / "config.types.json5"
 ROOT_DESCRIPTOR = ROOT / "config.descriptor.json5"
 ROOT_CONFIG = ROOT / "config.json5"
 ENV_FILE = ROOT / ".env"
-
-LOGGER = logging.getLogger("aidir.settings")
 
 # The host itself is not a browser session. It needs every permission because it
 # is the component the browser session is authorized against.
@@ -264,9 +260,11 @@ class SettingsRuntime:
     def refresh(self) -> None:
         """Reload every document from disk and rebuild the effective cache."""
         self._bind_callbacks()
+        effective: dict[str, dict[str, Any]] = {}
         for document_id in self.service.documents:
             result = self.load(document_id)
-            self._effective[document_id] = result.effective
+            effective[document_id] = result.effective
+        self._effective = effective
 
     def effective(self, document_id: str = MAIN_DOCUMENT) -> dict[str, Any]:
         """Resolved values of one document; placeholders already substituted."""
@@ -284,20 +282,8 @@ class SettingsRuntime:
     # ── callbacks ───────────────────────────────────────────────────
 
     def _on_after_save(self, previous: Any, current: Any, event: dict[str, Any]) -> None:
-        """Refresh the effective cache after a committed write.
-
-        aiset calls this with (previous stored tree, new stored tree, event).
-        The cache must be refreshed here and not lazily, because a write made
-        through the HTTP API has to be visible to the running process at once.
-        """
-        del previous, current  # only the event is needed
-        document_id = str(event.get("document") or MAIN_DOCUMENT)
-        if document_id not in self.service.documents:
-            return
-        try:
-            self._effective[document_id] = self.load(document_id).effective
-        except SettingsError as exc:
-            LOGGER.warning("settings cache not refreshed document=%s reason=%s", document_id, exc)
+        """Keep the saved editor revision separate from the running generation."""
+        del previous, current, event
 
     def _on_probe_changes(self, previous: Any, current: Any, changed_paths: list[str]) -> None:
         """Host veto hook. aidir validates through the descriptor, so no veto."""

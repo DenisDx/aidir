@@ -48,54 +48,88 @@ async def _copy_key(source, dest, key: str) -> str:
     plain hash would keep the whole body in RAM on the destination.
     """
     key_type = await source.type(key)
+    if key_type == "none":
+        return "skip"
+    ttl_ms = await source.pttl(key)
+    if ttl_ms == -2:
+        return "skip"
+
     if key_type == "string":
         if ":taskbody:" in key:
             # Bodies are rebuilt from the task hash below; copying the raw blob
             # could disagree with the marker written for the destination.
             return "taskbody"
         value = await source.get(key)
-        if value is not None:
-            await dest.set(key, value)
+        if value is None:
+            raise ValueError(f"String key disappeared while reading: {key}")
+        pipe = dest.pipeline(transaction=True)
+        pipe.delete(key)
+        pipe.set(key, value)
+        if ttl_ms > 0:
+            pipe.pexpire(key, ttl_ms)
+        await pipe.execute()
     elif key_type == "hash":
         if ":task:" in key:
             namespace, _, task_id = key.rpartition(":task:")
             source_store = TaskStore(source, namespace)
-            # Load merges a split body with its metadata, so an already
-            # converted task is not written back without its payload.
-            full = await source_store.load(task_id)
+            full = await source_store.load_strict(task_id)
             if full is None:
                 return "skip"
             dest_store = TaskStore(dest, namespace)
             if str(full.get("status") or "") in _TERMINAL:
-                await dest_store.save_terminal(task_id, full)
+                await dest_store.save_terminal(
+                    task_id, full, replace=True, ttl_ms=ttl_ms
+                )
             else:
-                await dest.hset(key, mapping=full)
-                await dest.delete(dest_store.body_key(task_id))
-                await dest.hdel(key, "body_format")
+                pipe = dest.pipeline(transaction=True)
+                pipe.delete(key, dest_store.body_key(task_id))
+                pipe.hset(key, mapping=full)
+                if ttl_ms > 0:
+                    pipe.pexpire(key, ttl_ms)
+                await pipe.execute()
         else:
             raw = await source.hgetall(key)
-            if raw:
-                await dest.hset(key, mapping=raw)
+            if not raw:
+                raise ValueError(f"Hash key disappeared while reading: {key}")
+            pipe = dest.pipeline(transaction=True)
+            pipe.delete(key)
+            pipe.hset(key, mapping=raw)
+            if ttl_ms > 0:
+                pipe.pexpire(key, ttl_ms)
+            await pipe.execute()
     elif key_type == "set":
         members = await source.smembers(key)
-        if members:
-            await dest.sadd(key, *members)
+        if not members:
+            raise ValueError(f"Set key disappeared while reading: {key}")
+        pipe = dest.pipeline(transaction=True)
+        pipe.delete(key)
+        pipe.sadd(key, *members)
+        if ttl_ms > 0:
+            pipe.pexpire(key, ttl_ms)
+        await pipe.execute()
     elif key_type == "zset":
         rows = await source.zrange(key, 0, -1, withscores=True)
-        if rows:
-            await dest.zadd(key, {member: score for member, score in rows})
+        if not rows:
+            raise ValueError(f"Sorted set key disappeared while reading: {key}")
+        pipe = dest.pipeline(transaction=True)
+        pipe.delete(key)
+        pipe.zadd(key, {member: score for member, score in rows})
+        if ttl_ms > 0:
+            pipe.pexpire(key, ttl_ms)
+        await pipe.execute()
     elif key_type == "list":
         rows = await source.lrange(key, 0, -1)
-        if rows:
-            await dest.rpush(key, *rows)
-    elif key_type == "none":
-        return "skip"
+        if not rows:
+            raise ValueError(f"List key disappeared while reading: {key}")
+        pipe = dest.pipeline(transaction=True)
+        pipe.delete(key)
+        pipe.rpush(key, *rows)
+        if ttl_ms > 0:
+            pipe.pexpire(key, ttl_ms)
+        await pipe.execute()
     else:
         raise ValueError(f"Unsupported Redis type: {key_type}")
 
-    pttl = await source.pttl(key)
-    if pttl and pttl > 0:
-        await dest.pexpire(key, pttl)
     return key_type
 
 
@@ -119,6 +153,7 @@ async def migrate(
     counts: dict[str, int] = {}
     copied = 0
     failed = 0
+    seen: set[str] = set()
     started = time.monotonic()
     try:
         await source.ping()
@@ -127,6 +162,10 @@ async def migrate(
         while True:
             cursor, keys = await source.scan(cursor, match=pattern, count=200)
             for key in keys:
+                key = str(key)
+                if key in seen:
+                    continue
+                seen.add(key)
                 try:
                     if dry_run:
                         key_type = await source.type(key)

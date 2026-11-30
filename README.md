@@ -615,7 +615,10 @@ metadata, while `payload`, `result`, `upstream_response` and
 versions in batches (`tasks.body_offload_batch`). The compression level is
 `tasks.body_compression_level` (0 disables compression without discarding the
 body). Do not set `tasks.body_storage: false` to select the old layout: the
-current writer and cron conversion discard the body in that mode.
+current writer and cron conversion intentionally discard the body in that
+mode. The offload work budget includes skipped tasks, preserves unfinished
+SCAN pages, and changes a task only when it still matches the inline terminal
+snapshot that was read.
 
 This layout lets Dragonfly move cold bodies to an SSD while keys and metadata
 stay in RAM. `install.sh` asks which backend to use and keeps the choice in
@@ -635,10 +638,12 @@ python -m core.migrate_datastore \
 ```
 
 The tool copies strings, hashes, sets, sorted sets and lists, and writes
-terminal task bodies in the split layout. A key-copy error makes the command
-exit nonzero. Check counts, sampled bodies and expirations before switching
-traffic. Do not retry into a partially populated destination; the remaining
-migration limitations are listed in [proposal_1.md](proposal_1.md).
+terminal task bodies in the split layout. Every key is replaced atomically
+rather than merged, duplicate SCAN entries are ignored, and task body keys
+inherit the metadata TTL. A damaged split task fails without replacing a good
+destination task. Reruns therefore repair a partial destination; a key-copy
+error still makes the command exit nonzero. Check counts, sampled bodies and
+expirations before switching traffic.
 
 ### llama.cpp providers
 

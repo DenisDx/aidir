@@ -221,6 +221,26 @@ class ReloadConfigTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(changed, ["endpoints"])
 
+    async def test_reload_compares_with_the_last_applied_generation(self):
+        """An editor save cannot hide a structural change from reload."""
+        from core.app import Core
+
+        before = {
+            "endpoints": [{"id": "openaix", "port": 21434}],
+            "workers": {"items": {}},
+        }
+        after = {
+            "endpoints": [{"id": "openaix", "port": 21435}],
+            "workers": {"items": {}},
+        }
+        core = self._core(after)
+        core._applied_config = before
+
+        with patch("core.app.resolve_worker_configs", return_value={}):
+            result = await Core.reload_config(core)
+
+        self.assertEqual(result["restart_required"], ["endpoints"])
+
 
 if __name__ == "__main__":
     unittest.main()

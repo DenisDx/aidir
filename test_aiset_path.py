@@ -81,6 +81,32 @@ class InstalledLibraryTests(unittest.TestCase):
             self.assertIsNone(module.ensure_aiset_importable())
         self.assertEqual(before, sys.path)
 
+    def test_checkout_wins_over_a_stale_installed_package(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp, isolated_aiset():
+            package = pathlib.Path(tmp) / "aiset"
+            package.mkdir()
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            for name in ("resolver", "service", "store", "asgi", "merge"):
+                (package / f"{name}.py").write_text("", encoding="utf-8")
+            installed = type(sys)("aiset")
+            installed.__file__ = "/venv/site-packages/aiset/__init__.py"
+            with mock.patch.object(module, "AISET_SRC", pathlib.Path(tmp)), \
+                 mock.patch.dict(sys.modules, {"aiset": installed}):
+                self.assertEqual(module.ensure_aiset_importable(), pathlib.Path(tmp))
+                self.assertTrue(
+                    pathlib.Path(sys.modules["aiset"].__file__).is_relative_to(
+                        pathlib.Path(tmp)
+                    )
+                )
+
+    def test_an_installed_package_is_used_when_checkout_is_absent(self):
+        module = load_module()
+        with isolated_aiset(), \
+             mock.patch.object(module, "AISET_SRC", pathlib.Path("/missing/src")), \
+             mock.patch.object(module, "_library_error", return_value=None):
+            self.assertIsNone(module.ensure_aiset_importable())
+
 
 class MissingLibraryTests(unittest.TestCase):
     """No checkout at all: name the three ways to get one."""

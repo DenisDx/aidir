@@ -7,6 +7,7 @@ Handles SIGHUP for config reload.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import faulthandler
 import signal
@@ -136,6 +137,7 @@ class Core:
         self._shutdown_lock = asyncio.Lock()
         self._manage_local_servers = manage_local_servers
         self._loop_workers_only = loop_workers_only
+        self._applied_config = copy.deepcopy(self.config.raw())
         self.started_at = time.time()
 
     def _owns_task_recovery(self) -> bool:
@@ -587,7 +589,9 @@ class Core:
         reported instead: they need a restart, and a reload that pretended
         otherwise would be a lie.
         """
-        before = self.config.raw()
+        before = copy.deepcopy(
+            getattr(self, "_applied_config", self.config.raw())
+        )
         try:
             self.config.load()
         except Exception as exc:
@@ -636,6 +640,14 @@ class Core:
         result["restart_required"] = self._sections_needing_restart(before, after)
         if any(key.endswith("_error") for key in result):
             result["ok"] = False
+        applied = copy.deepcopy(after)
+        for section in result["restart_required"]:
+            if section in before:
+                applied[section] = copy.deepcopy(before[section])
+            else:
+                applied.pop(section, None)
+        if result["ok"]:
+            self._applied_config = applied
         await self._apply_redis_runtime_settings()
         if result["restart_required"]:
             log(
