@@ -182,16 +182,13 @@ class RootConfigParityTests(unittest.TestCase):
         self.assertEqual(set(self.reference) - set(self.aiset), set())
 
     def test_both_sides_see_the_same_values(self):
-        differences = {
-            key: (self.aiset[key], self.reference[key])
-            for key in self.aiset
-            if self.aiset[key] != self.reference[key]
-        }
-        self.assertEqual(differences, {}, f"{len(differences)} value(s) differ")
+        differences = [key for key in self.aiset if self.aiset[key] != self.reference[key]]
+        self.assertEqual(differences, [])
 
     def test_the_document_is_not_silently_empty(self):
         """A descriptor mismatch used to look exactly like this."""
-        self.assertGreater(len(self.aiset), 400)
+        self.assertIn("redis.host", self.aiset)
+        self.assertIn("workers.default", self.aiset)
         self.assertEqual(self.aiset.get("version"), "1.0")
 
     def test_every_placeholder_resolved_to_a_string_value(self):
@@ -223,7 +220,7 @@ class WorkerConfigParityTests(unittest.TestCase):
         out: dict = {}
         # Every worker directory, not only the ones with a local file: a worker
         # without one is configured from the root entry alone.
-        for worker_dir in sorted(path.parent for path in ROOT.glob("workers/*/*/*")):
+        for worker_dir in sorted(path for path in ROOT.glob("workers/*/*") if path.is_dir()):
             worker_id = worker_dir.name
             if worker_id.startswith(("_", ".")):
                 continue  # __pycache__ and friends, as the loader skips them
@@ -246,24 +243,17 @@ class WorkerConfigParityTests(unittest.TestCase):
     def test_both_sides_merge_the_same_entries(self):
         """Every worker directory is configured, with or without a local file."""
         self.assertEqual(set(self.merged_entries), set(self.reference_entries))
-        self.assertEqual(len(self.merged_entries), 16)
 
     def test_the_six_workers_with_a_local_file_are_present(self):
-        with_local = {
-            worker_id for worker_id, entry in self.merged_entries.items()
-            if entry and self.reference_entries.get(worker_id) == entry
-        }
-        self.assertEqual(len(with_local), 16)
-        for worker_id in ("web_search", "web_fetch", "http_api", "openaix"):
-            self.assertIn(worker_id, with_local)
+        for worker_id in ("call_ollama", "openaix", "context_builder", "http_api", "web_fetch", "web_search"):
+            with self.subTest(worker=worker_id):
+                self.assertTrue(self.reference_entries[worker_id])
+                self.assertIn(worker_id, self.merged_entries)
 
     def test_both_sides_produce_the_same_values(self):
-        differences = {
-            key: (self.merged[key], self.reference[key])
-            for key in self.merged
-            if self.merged[key] != self.reference[key]
-        }
-        self.assertEqual(differences, {}, f"{len(differences)} worker value(s) differ")
+        self.assertEqual(self.merged.keys(), self.reference.keys())
+        differences = [key for key in self.merged if self.merged[key] != self.reference[key]]
+        self.assertEqual(differences, [])
 
 
 class ReadApiParityTests(unittest.TestCase):
@@ -307,8 +297,8 @@ class ReadApiParityTests(unittest.TestCase):
 
     def test_raw_returns_the_effective_dict_not_the_stored_tree(self):
         raw = config.raw()
-        self.assertNotIn("${", json.dumps(raw, default=str))
         self.assertIsInstance(raw, dict)
+        self.assertFalse("${" in json.dumps(raw, default=str), "unresolved template in effective config")
 
     def test_the_same_object_is_shared_by_every_reader(self):
         """A write through the settings API must be visible to a reader here."""

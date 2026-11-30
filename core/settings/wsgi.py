@@ -81,5 +81,6 @@ def build_asgi_app(service: Service, resolve_principal: Any = None) -> Any:
     return create_asgi_app(
         service,
         base=SETTINGS_BASE,
+        principal_resolver=lambda environ: ANONYMOUS,
         principal_from_scope=resolve_principal,
     )

@@ -84,7 +84,7 @@ for a confirmation.
 | # | Step | What happens |
 |---|---|---|
 | 1 | Prerequisites | Docker, Python, `crontab`, `python3-venv` are checked; the Docker daemon is started |
-| 2 | The aiset submodule | `git submodule update --init --recursive`; a missing checkout in a non-Git tree is a warning, not an abort |
+| 2 | The aiset submodule | Initialize if missing; refuse a populated Git checkout at the wrong commit. A missing checkout in a non-Git tree is a warning, not an abort. |
 | 3 | The configuration | `config.json5` is created from the template when it is missing, or replaced when a template argument is given. The backups rotate: `.bak` → `.bak.bak` → `.bak.bak.bak` (three generations) |
 | 4 | `.env` | Created from `.env.example`; `AIDIR_ROOT` is set; the WebUI password is prompted for twice (or generated and printed); `chmod 600` |
 | 5 | The virtual environment | `python3 -m venv venv`, then `pip install -r requirements.txt` |
@@ -200,29 +200,14 @@ journalctl --user -u aidir -f
 
 ### 3.3 Docker Compose
 
-```yaml
-services:
-  redis:
-    image: redis:7-alpine
-    container_name: aidir_redis
-    restart: unless-stopped
-    command: redis-server ${REDIS_PASSWORD:+--requirepass $REDIS_PASSWORD}
-    ports: ["${REDIS_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"]
-    volumes: ["./docker/volumes/redis:/data"]
-    healthcheck: ["CMD", "redis-cli", "ping"]
+[docker-compose.yml](../docker-compose.yml) defines Redis and nginx, including
+their images, container names, restart policies, published ports, volumes and
+health check. Redis uses `docker/volumes/redis`; nginx mounts the frontend
+read-only and uses `WEBUI_PORT` to reach the backend. For Dragonfly, the
+installer also passes [docker-compose.dragonfly.yml](../docker-compose.dragonfly.yml);
+the base file alone always starts Redis.
 
-  nginx:
-    build: ./nginx
-    container_name: aidir_nginx
-    restart: unless-stopped
-    ports: ["${NGINX_HTTP_PORT:-8080}:80"]
-    volumes: ["./webui/frontend:/usr/share/nginx/html:ro"]
-    environment: { WEBUI_PORT: "${WEBUI_PORT:-20082}" }
-    extra_hosts: ["host.docker.internal:host-gateway"]
-    depends_on: [redis]
-```
-
-The `--requirepass` flag is added only when `REDIS_PASSWORD` is non-empty. The host
+Redis receives `--requirepass` with the configured password (empty by default). The host
 bind defaults to loopback. If the bind is widened, `install.sh` generates
 `REDIS_PASSWORD`; the container health check authenticates with it.
 

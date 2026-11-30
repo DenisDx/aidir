@@ -88,6 +88,16 @@ class UsageStoreTestCase(unittest.TestCase):
 class TestAggregates(UsageStoreTestCase):
     """Verify the aggregate rows of the store."""
 
+    def test_existing_database_directory_keeps_its_permissions(self) -> None:
+        """A custom database path does not give the store ownership of its parent."""
+        self.store.close()
+        os.chmod(self.directory, 0o750)
+        self.store.open()
+        self.assertEqual(os.stat(self.directory).st_mode & 0o777, 0o750)
+        self.assertTrue(self.store.record_call(_event()))
+        for suffix in ("", "-wal", "-shm"):
+            self.assertEqual(os.stat(self.path + suffix).st_mode & 0o777, 0o600)
+
     def test_a_call_updates_the_model_row(self) -> None:
         """One call adds its counters to the row of its model."""
         self.assertTrue(self.store.record_call(_event()))

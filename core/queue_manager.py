@@ -275,22 +275,28 @@ class QueueManager:
         forever.
         """
         task = self._tasks.pop(task_id, None)
-        is_external = task.external if task is not None else False
-        if is_external and task is not None and task.status in {STATUS_CREATED, STATUS_QUEUED}:
-            task.status = STATUS_CANCELED
-            task.updated_at = datetime.now(timezone.utc)
-            task.finished_at = task.updated_at
-            task.error = {"code": "TASK_REMOVED", "message": "The task was removed while it was waiting"}
+        if task is None:
+            external, status = await self._redis.hmget(self._tk(task_id), "external", "status")
+            is_external = str(external).lower() in {"1", "true"}
+        else:
+            is_external, status = task.external, task.status
+        if is_external and status in {STATUS_CREATED, STATUS_QUEUED}:
+            now = datetime.now(timezone.utc)
+            error = {"code": "TASK_REMOVED", "message": "The task was removed while it was waiting"}
+            if task is not None:
+                task.status = STATUS_CANCELED
+                task.updated_at = task.finished_at = now
+                task.error = error
             await self._redis.hset(self._tk(task_id), mapping={
                 "status": STATUS_CANCELED,
-                "updated_at": task.updated_at.isoformat(),
-                "finished_at": task.finished_at.isoformat(),
-                "error": json.dumps(task.error),
-                "error_code": task.error["code"],
+                "updated_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "error": json.dumps(error),
+                "error_code": error["code"],
             })
         pipe = self._redis.pipeline()
         if not is_external:
-            self._store.delete(task_id, pipe=pipe)
+            await self._store.delete(task_id, pipe=pipe)
         # Always remove from queue ZSET (task is no longer waiting)
         for task_type in self._QUEUE_TASK_TYPES:
             pipe.zrem(self._q(task_type), task_id)

@@ -132,6 +132,17 @@ class SecretSafetyTests(unittest.TestCase):
 class ToolContentTests(unittest.TestCase):
     """A tool result must never reach the model as half a JSON document."""
 
+    def test_only_readable_leaf_values_are_forwarded(self):
+        """A model gets permitted siblings, not the combined source or denied children."""
+        node = {"access_denied": True, "field": {"secret": False}, "value_text": "private aggregate", "children": [
+            {"value_text": "visible"},
+            {"access_denied": True, "field": {"secret": True}, "value_text": "private leaf",
+             "items": [{"value_text": "private item"}]},
+        ]}
+        content = _tool_content("settings_get_tree", {"node": node})
+        self.assertIn("visible", content)
+        self.assertNotIn("private", content)
+
     def test_a_tree_is_bounded_by_depth_and_marked_truncated(self):
         """MAX_TREE_DEPTH is 3, so the fourth level must be summarised, not walked."""
         from core.settings.agent import MAX_TREE_DEPTH

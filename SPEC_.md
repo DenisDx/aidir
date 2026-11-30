@@ -1,15 +1,16 @@
 # SPEC Overlay
 
-Status: active. Date: 2026-10-29.
+Status: active.
 
 This file is the editable overlay over [SPEC.md](SPEC.md). It records the
 changes and decisions that have been approved since the base specification was
-last synchronized. If this file and `SPEC.md` disagree, this file wins.
+last synchronized. Approved amendments take precedence for the provisions
+they identify; unaffected baseline requirements remain in force.
 
-The user merges this overlay into `SPEC.md` from time to time, then deletes
-`SPEC_.md`. Agents must add new specification changes here, not in `SPEC.md`.
-Direct edits to `SPEC.md` are forbidden unless the user explicitly approves a
-narrow, one-time correction.
+The user consolidates the overlay and decides when to retire it. Agents do
+not edit the baseline, perform the merge or remove the overlay. Record only
+approved amendments, within the delegated scope and using the effective local
+document rules in `AGENTS.md`.
 
 ## 1. Documentation and proposal lifecycle
 

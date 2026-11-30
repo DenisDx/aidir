@@ -634,6 +634,8 @@ class Core:
                 result["usage_rules_error"] = str(exc)
 
         result["restart_required"] = self._sections_needing_restart(before, after)
+        if any(key.endswith("_error") for key in result):
+            result["ok"] = False
         await self._apply_redis_runtime_settings()
         if result["restart_required"]:
             log(

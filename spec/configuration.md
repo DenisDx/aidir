@@ -42,7 +42,7 @@ aiset/src/aiset/
 | **Descriptor-driven configuration** | A descriptor is compiled at process start and becomes the allowlist. An undeclared key is an `undeclared_field` **error**, and the whole document becomes `invalid_on_disk`. |
 | **Source-preserving edits** | Comments, quoting, trailing commas, CRLF/BOM, Unicode and the final newline survive a write byte for byte outside the edited region. |
 | **Atomic, revision-checked writes** | A write takes a sidecar `flock` lock, writes a temporary file, `fsync`s and `os.replace`s it. A bounded `.back` chain keeps the last known good. Every write requires **both** `expected_revision` and `expected_descriptor_revision`; a missing one is `REVISION_REQUIRED` (428), a stale one is `REVISION_CONFLICT` (409). |
-| **Secret handling** | A secret subtree is denied **as a whole** to a principal without `settings_read_secret`; a write needs `settings_edit_secret`. It is not redacted field by field. |
+| **Secret handling** | Without `settings_read_secret`, a secret and its enclosing aggregate have `access_denied: true` in both tree views. Individually authorized child rows remain visible. Editing a secret requires `settings_edit_secret`. |
 | **`${VAR}` substitution** | One global precedence: host overrides → the process environment → the supplied `.env` mapping → the inline `:-` default → the descriptor default. POSIX `:-` only, single pass. A resolved value is data, never structure. |
 | **Batch operations** | `set` / `add` / `remove` / `move` / `rename` / `drop` are applied in order to one in-memory candidate and committed as one write. A failing operation leaves the file byte-for-byte unchanged. |
 | **Tree snapshots** | One authorized snapshot per revision, with per-node `capabilities`, `origin`, `comments`, `template` and `access_denied`. |
@@ -77,8 +77,8 @@ Two traps are handled:
   that shadows the real one, so the cached modules are purged before retrying;
 - the damaged-checkout failure is `ImportError`, not `ModuleNotFoundError`.
 
-`install.sh` runs `git submodule update --init --recursive`, so a plain clone
-installs correctly.
+`install.sh` initializes a missing submodule and checks the recorded commit
+for an existing Git checkout. It refuses to overwrite a mismatched checkout.
 
 **A submodule checkout is on a detached HEAD.** `git pull` there fails with "You
 are not currently on a branch". Run `git switch main` first. A commit made while
@@ -200,16 +200,17 @@ resolved dict.
 | Trigger | Path |
 |---|---|
 | **SIGHUP** | `core/app.py:876` → `core.reload_config()` → `self.config.load()` → `runtime.refresh()` |
-| **The WebUI "Reload settings" button** | `POST /api/settings/reload` → `runtime.refresh()` **and** `core.reload_config()`; returns the new revision; a `SettingsError` is a 422 |
+| **The WebUI "Reload settings" button** | `POST /api/settings/reload` calls `core.reload_config()` once; success returns the revision and restart sections. A rejected configuration returns 422 and a component application failure returns 500. |
 | **After any committed write** | The library's `on_after_save` → the document is re-loaded and the cache re-cached |
 | **The doctor** | `SettingsRuntime(root=...).build(refresh=False)` — registers without loading, because an invalid document *is* the finding |
 
 **The library does not poll the file.** An external edit is adopted only on
 `refresh()` or `POST /load`.
 
-**Known limitation:** `Core.reload_config` refreshes only the settings cache. The
-workers, the endpoints and the resource model are not rebuilt, so a `reload`-policy
-change to `workers.*` or `models.providers.*` effectively needs a restart.
+`Core.reload_config` reinitializes already-loaded workers, updates resources in
+place, and reapplies scheduler, peer monitor, billing-rule and datastore settings.
+It does not rebuild listeners or discover newly enabled workers. See also
+[the audit](../proposal_1.md) for restart reporting after an editor save.
 
 ---
 
@@ -219,8 +220,8 @@ change to `workers.*` or `models.providers.*` effectively needs a restart.
 
 | File | Role |
 |---|---|
-| `config.descriptor.json5` | The schema of `config.json5` — 19 top-level sections |
-| `config.types.json5` | A declaration-only descriptor holding 20 reusable shapes |
+| `config.descriptor.json5` | The schema of the root configuration |
+| `config.types.json5` | A declaration-only descriptor holding reusable shapes |
 | `workers/<type>/<id>/descriptor.json5` | The schema of that worker's `config.json5` |
 
 Every worker descriptor is a thin wrapper over a shared typedef. For example
@@ -246,7 +247,7 @@ never disagree.
 
 ### 3.3 The reusable shapes
 
-`config.types.json5` declares 20 shapes:
+`config.types.json5` declares the following shapes:
 
 | Shape | Kind | Purpose |
 |---|---|---|
@@ -268,6 +269,7 @@ never disagree.
 | `worker_context` | object | The context workers |
 | `worker_reject` | object | The `reject_agent` family |
 | `worker_plain` | object | The `echo_agent` / `selftest` family |
+| `billing_prices`, `billing_limit_rule`, `billing_model_block` | object | Per-token prices, budget rules and per-model billing settings |
 
 The `type: "any"` convention marks a region whose shape aidir owns (a tool
 `inputSchema`, an internal tool declaration): no type rule, no constraint, no
@@ -415,6 +417,7 @@ serves its editor assets at the application root).
 | POST | `/env` | Which environment variables are present (booleans only) |
 | POST | `/load` | Load a document |
 | POST | `/load/lkg` | Load the last known good |
+| POST | `/document/create` | Library create-if-absent for an already registered document, requiring its descriptor revision. Does not discover new worker paths. |
 | POST | `/descriptor/validate` | Validate the descriptor |
 | POST | `/merge` | Merge a document |
 | GET | `/assets/<name>` | `aiset.css`, `aiset.js`, `aiset-tree.js`, the host theme |
@@ -637,7 +640,9 @@ AGENT_PERMISSIONS = ("settings_read_source", "settings_read_effective", "setting
 
 The assistant's principal holds exactly these. Consequences:
 
-- it **cannot read a secret** — a secret subtree is denied by the library;
+- it is **not authorized to read secrets**. Its tree tool forwards readable
+  children of mixed containers, never their combined source or the contents
+  of a secret field;
 - it **cannot write** — `settings_write` is absent, and `settings_stage_operations`
   runs `apply_operations(..., dry_run=True)`, which needs only `settings_validate`;
 - a dry run writes nothing.
@@ -722,11 +727,11 @@ reference reader must use a parser the service does not use.
 | 3 | `workers.items.<id>` is a flat `worker_entry`, not a union of the eight families. |
 | 4 | The non-admin permission groups are effectively read-only. `principal_for` intersects the account's group names with the permission names; since the groups are things like `all`, any other group name falls back to `READ_ONLY_PERMISSIONS`. There is no documented vocabulary of group names beyond `all` / `admin` / `root`. |
 | 5 | `endpoints[].request_timeout` and `endpoints[].tools` are declared although the code ignores them, so old local configurations keep loading — but they also hide typos. |
-| 6 | `endpoints[].peer_resources` is read by the endpoint and documented in the README but **not declared** — adding it to a configuration file is a startup error. |
+| 6 | Resolved: `endpoints[].peer_resources` is declared in the root descriptor. |
 | 7 | Resolved: `envids.check_period_minutes` drives context pruning and `envids.store_duration_minutes` bounds the retention. |
 | 8 | Resolved: `logging.logs` and the legacy alias `logging.log_overrides` are declared as open maps of per-file maintenance settings. |
-| 9 | `config.json5` is git-ignored at **any** depth, so a *new* worker `config.json5` would be silently ignored by `git add`. The six existing ones are tracked. |
-| 10 | `reload_config` only refreshes the cache — it does not re-resolve the workers, the resources or the endpoints. |
+| 9 | Only the active root `config.json5` is git-ignored; worker defaults belong in the repository. |
+| 10 | Reload reapplies settings to existing components, but does not recreate listeners; see §2.5. |
 | 11 | The browser acceptance pass (TEST.md 7.1) is still open. Everything an HTTP client can verify is a test, but the rendered page must be opened **through nginx**. |
 | 12 | The front-end asset path is fragile: the page must ask for `/api/settings/assets/aiset.js` and nginx must forward both prefixes with `^~`. A backend-only test cannot catch this. |
 | 13 | The library's MCP adapter and its lifecycle-hook dispatcher are not implemented. A hook-bound node is accepted by the descriptor compiler, but any write touching it is refused with `UNSUPPORTED_CAPABILITY`. |

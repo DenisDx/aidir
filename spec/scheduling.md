@@ -64,10 +64,10 @@ into the task's chunk queue and set its done event.
 and dispatches on `type`; an unknown type raises `ValueError`, which is what makes
 the scheduler quarantine a corrupt member.
 
-**Not persisted:** `fallbacks`, `on_reject`, `next_retry_at`. A task that round-trips
-through Redis loses its fallback chain.
+`fallbacks`, `on_reject`, `fallback_index`, `retry_attempt` and `next_retry_at`
+are persisted, so a recovered task retains its retry and fallback state.
 
-**Not persisted either:** the in-memory `asyncio.Event` and `asyncio.Queue` — they
+**Not persisted:** the in-memory `asyncio.Event` and `asyncio.Queue` — they
 are recreated when the task is deserialized.
 
 ---
@@ -78,9 +78,10 @@ are recreated when the task is deserialized.
 
 | Key | Type | Content |
 |---|---|---|
-| `{ns}:queue:agent` | ZSET | member = task id, score = priority |
+| `{ns}:queue:agent` | ZSET | member = task id, score combines priority and enqueue time |
 | `{ns}:queue:tool` | ZSET | the same |
-| `{ns}:task:{task_id}` | HASH | the full task |
+| `{ns}:task:{task_id}` | HASH | Task metadata; active and legacy tasks also hold the inline body. |
+| `{ns}:taskbody:{task_id}` | STRING | Split terminal body, when stored. See [datastore layout](../README.md#datastore-redis-or-dragonfly). |
 | `{ns}:queue:quarantine` | HASH | task id → `{task_type, reason}` |
 
 ### 2.2 Priority
@@ -91,11 +92,9 @@ are recreated when the task is deserialized.
 | `PRIORITY_NORMAL` | 5 | The default |
 | `PRIORITY_IDLE` | 10 | Lowest |
 
-**Lower is more urgent**, so the ZSET score *is* the priority and `ZPOPMIN` pops the
-most urgent task.
-
-Within one priority class, Redis orders members lexicographically — that is, by task
-id (a uuid4). There is **no FIFO guarantee**.
+**Lower is more urgent.** `ZPOPMIN` orders by priority first, then enqueue
+timestamp within a priority class. Redis uses the task id only to break ties
+between identical scores.
 
 ### 2.3 Type separation
 
@@ -111,7 +110,8 @@ across types**: under sustained agent load, a tool task can starve.
 task.status = STATUS_QUEUED
 task.updated_at = now
 pipe = redis.pipeline(transaction=True)
-pipe.zadd(self._q(task.type), {task.id: task.priority})
+pipe.zadd(self._q(task.type), {task.id: self._queue_score(task)})
+self._store.reset_inline(task.id, pipe=pipe)
 pipe.hset(self._tk(task.id), mapping=task.to_redis_hash())
 await pipe.execute()
 ```
@@ -124,7 +124,8 @@ endpoints while the HASH is the durable record.
 
 ### 2.5 Startup recovery
 
-`QueueManager.recover_startup_tasks()` runs once, right after the queue is created.
+`QueueManager.recover_startup_tasks()` runs at primary service startup, not
+in a cron-only process.
 
 | Situation | Action |
 |---|---|

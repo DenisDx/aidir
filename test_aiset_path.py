@@ -133,7 +133,7 @@ class IncompleteCheckoutTests(unittest.TestCase):
             self.assertIn("__init__.py", message)
             self.assertIn("submodule status", message)
             self.assertIn("Underlying error:", message)
-            self.assertIn("git -C aiset pull --ff-only", message)
+            self.assertIn("git submodule update --init --recursive -- aiset", message)
 
     def test_a_broken_module_is_not_reported_as_missing(self):
         """`ImportError` from inside the package counts, not only a missing name."""

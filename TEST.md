@@ -43,6 +43,13 @@ live smoke and acceptance checks require:
 Never run destructive test requests against production data. Use a dedicated
 instance name (`AIDIR_INSTANCE`) and a test configuration where possible.
 
+For unit tests in a fresh, **disposable** checkout, initialise the pinned
+submodule (`git submodule update --init --recursive`), create `venv`, install
+`requirements.txt`, and copy `.env.example` to `.env` and `config.json5.example`
+to `config.json5`. No deployment or real provider credentials are needed.
+Node.js runs the frontend contract tests. Never overwrite an active instance's
+configuration for a test.
+
 ## 3. Syntax and static checks
 
 Run these checks before the test suites:
@@ -132,6 +139,7 @@ python -m unittest -v \
 python -m unittest -v \
   test_config_descriptor \
   test_settings_backend \
+  test_settings_agent \
   test_settings_parity \
   test_frontend_boot_order \
   test_settings_styles \
@@ -182,17 +190,21 @@ for f in config.types.json5 config.descriptor.json5 \
          workers/tool/http_api/descriptor.json5 \
          workers/tool/web_fetch/descriptor.json5 \
          workers/tool/web_search/descriptor.json5; do
-  aiset/.venv/bin/aiset validate-descriptor "$f" --strict \
+  PYTHONPATH=aiset/src venv/bin/python -m aiset.cli validate-descriptor "$f" --strict \
       --typedef config.types.json5 --format text
 done
 
-# 2. Both shipped root configurations and every worker file must load clean
+# 2. The active root, shipped template and every worker file must load clean
 python -m unittest -v test_config_descriptor
 ```
 
 Expected: every descriptor prints `valid: True`, and the test run ends with
 `OK`. A failure names the exact configuration path that the descriptor does not
-cover; add the missing declaration to the descriptor, do not relax the test.
+cover. Correct the file or descriptor according to the contract; do not
+declare obsolete keys merely to pass validation. On every aiset update,
+run `python -m unittest test_config_descriptor.SecretTests test_settings_backend test_settings_agent`.
+A restricted reader or assistant must still see public siblings in a mixed
+section without receiving the secret or its parent aggregate in either view.
 
 ### 4.2 Anthropic Messages protocol
 

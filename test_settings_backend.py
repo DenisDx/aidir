@@ -236,7 +236,7 @@ class AsgiTransportTests(unittest.TestCase):
             resolver=build_resolver(),
         )
         self.service = service
-        self.app = build_asgi_app(service)
+        self.app = build_asgi_app(service, lambda scope: principal_for(["all"], "tester"))
 
     def _call(self, method, url, payload=None, cookie=None):
         """Send one request through the mounted application."""
@@ -287,6 +287,25 @@ class AsgiTransportTests(unittest.TestCase):
         status, payload = self._call("GET", f"{SETTINGS_BASE}/documents")
         self.assertEqual(status, 200)
         self.assertEqual(payload["documents"], ["main"])
+
+    def test_missing_session_resolver_never_grants_demo_permissions(self):
+        """A host that supplies no principal cannot read settings."""
+        self.app = build_asgi_app(self.service)
+        status, _ = self._call("GET", f"{SETTINGS_BASE}/documents")
+        self.assertEqual(status, 403)
+
+    def test_a_declared_but_unwritten_setting_is_reported_as_absent(self):
+        """The editor can show an absent field independently of the installation."""
+        target = self._temp / "empty.json5"
+        target.write_text("{}", encoding="utf-8")
+        self.service.register("empty", target, '{"descriptor_version":"1.0", "root":'
+                              '{"type":"object","children":{"directory":{"type":"string"}}}}')
+        status, payload = self._call("GET", f"{SETTINGS_BASE}/tree?document=empty")
+        self.assertEqual(status, 200, payload)
+        directory, = payload["node"]["children"]
+        self.assertEqual(directory["path"], "/directory")
+        self.assertFalse(directory["exists"])
+        self.assertEqual(directory["field"]["type"], "string")
 
     def test_tree_returns_a_snapshot(self):
         status, payload = self._call("GET", f"{SETTINGS_BASE}/tree?document=main&path=&view=source")
@@ -373,6 +392,8 @@ class WebUIMountTests(unittest.TestCase):
 
         class FakeRedis:
             async def get(self, key):
+                if key.endswith(":reload-test"):
+                    return json.dumps({"login": "tester", "permissions": ["all"]})
                 return None
 
         class FakeCore:
@@ -381,13 +402,19 @@ class WebUIMountTests(unittest.TestCase):
             def raw(self):
                 return {}
 
-            def reload_config(self):
-                return None
+            async def reload_config(self):
+                return {"ok": False, "resources_error": "resource configuration rejected"}
 
             def embedded_cron_enabled(self):
                 return False
 
         cls.client = TestClient(create_app(FakeCore()))
+
+    def test_partial_reload_is_not_reported_as_success(self):
+        """A component failure is visible to the caller of the authenticated reload route."""
+        response = self.client.post("/api/settings/reload", headers={"Authorization": "Bearer reload-test"})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"], {"resources_error": "resource configuration rejected"})
 
     def test_the_three_editor_assets_are_served(self):
         for name, content_type in (
@@ -560,7 +587,7 @@ class EditorContentTests(unittest.TestCase):
         cls.runtime = get_runtime()
         # staticmethod: a plain function stored as a class attribute becomes a
         # bound method, and the ASGI app would lose its first argument.
-        cls.app = staticmethod(build_asgi_app(cls.runtime.service))
+        cls.app = staticmethod(build_asgi_app(cls.runtime.service, lambda scope: principal_for(["all"], "tester")))
 
     def _tree(self, document_id: str, path: str = "") -> tuple[int, dict]:
         import anyio
@@ -617,15 +644,6 @@ class EditorContentTests(unittest.TestCase):
         children = {c["path"]: c for c in payload["node"]["children"]}
         self.assertTrue(children["/redis/password"]["field"]["secret"])
         self.assertFalse(children["/redis/host"]["field"]["secret"])
-
-    def test_a_declared_but_unwritten_setting_is_reported_as_absent(self):
-        """The `showAbsent` switch in the editor depends on this."""
-        status, payload = self._tree("main", "/logging/audit")
-        self.assertEqual(status, 200, payload)
-        directory = next(c for c in payload["node"]["children"] if c["path"].endswith("/directory"))
-        self.assertFalse(directory["exists"])
-        self.assertEqual(directory["field"]["type"], "string")
-
 
 class SessionPrincipalTests(unittest.TestCase):
     """The WebUI session decides who the caller is; aiset decides what it may do."""

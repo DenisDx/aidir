@@ -60,10 +60,9 @@ Check, from the repository root, in this order:
   ls {AISET_SRC}/aiset/__init__.py                 # does the package start?
   git -C aiset log -1 --oneline                    # which commit is pinned?
 
-Then bring the library and the pinned pointer up to date:
+After preserving any local changes, restore the commit recorded by aidir:
 
-  git submodule update --init --recursive
-  git -C aiset pull --ff-only && git add aiset && git commit -m "aiset: update\""""
+  git submodule update --init --recursive -- aiset"""
 
 
 def _aiset_modules() -> list[str]:

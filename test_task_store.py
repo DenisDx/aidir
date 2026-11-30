@@ -247,6 +247,30 @@ class TaskStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("aidir:task:t1", self.redis.hashes)
         self.assertNotIn("aidir:taskbody:t1", self.redis.strings)
 
+    async def test_queue_deletes_finished_internal_task_and_body(self):
+        """Removing an internal task clears its queue membership and both stored keys."""
+        from core.queue_manager import QueueManager
+        from core.task import Task
+
+        queue = QueueManager(self.redis)
+        task = Task(type="agent", payload={"model": "m"})
+        await queue.add_task(task)
+        await queue.mark_completed(task)
+        await queue.delete_task(task.id)
+        self.assertNotIn(task.id, self.redis.zsets["aidir:queue:agent"])
+        self.assertNotIn(self.store.task_key(task.id), self.redis.hashes)
+        self.assertNotIn(self.store.body_key(task.id), self.redis.strings)
+
+    async def test_deleting_a_persisted_external_task_preserves_its_body(self):
+        """A missing live registry entry must not shorten external-task retention."""
+        from core.queue_manager import QueueManager
+
+        await self.store.save_terminal("t1", {**_full_task("t1"), "external": "1"})
+        await QueueManager(self.redis).delete_task("t1")
+        restored = await self.store.load("t1")
+        self.assertEqual(restored["status"], "completed")
+        self.assertEqual(restored["result"], '{"answer":"ok"}')
+
     async def test_offload_converts_only_terminal_tasks(self):
         self.redis.hashes["aidir:task:done"] = _full_task("done")
         self.redis.hashes["aidir:task:running"] = {**_full_task("running"), "status": "running"}
@@ -257,6 +281,43 @@ class TaskStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("payload", self.redis.hashes["aidir:task:done"])
         self.assertEqual(self.redis.hashes["aidir:task:running"]["payload"], '{"model":"m","messages":[]}')
         self.assertNotIn("aidir:taskbody:already", self.redis.strings)
+
+    async def test_cron_honors_zero_compression_without_losing_payload(self):
+        """A compressible body stays plain JSON when the configured level is zero."""
+        from unittest.mock import AsyncMock, patch
+        from core import cron
+
+        payload = "a" * 1000
+        self.redis.hashes["aidir:task:t1"] = _full_task("t1", payload=payload)
+        with patch.object(cron, "_should_run", AsyncMock(return_value=True)), patch.object(
+            cron, "config", {"tasks.body_compression_level": 0}
+        ):
+            await cron.offload_task_bodies(self.redis)
+        self.assertEqual(self.redis.hashes["aidir:task:t1"]["body_format"], "j1")
+        self.assertEqual((await self.store.load("t1"))["payload"], payload)
+
+
+class MigrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unhandled_key_type_is_not_reported_as_copied(self):
+        """A non-expired key of an unsupported type must fail the copy."""
+        from unittest.mock import AsyncMock
+        from core.migrate_datastore import _copy_key
+
+        source = AsyncMock()
+        source.type.return_value = "stream"
+        with self.assertRaisesRegex(ValueError, "stream"):
+            await _copy_key(source, AsyncMock(), "stream-key")
+
+    async def test_partial_migration_exits_unsuccessfully(self):
+        """A failed key makes the CLI unsuitable for a successful cutover."""
+        from unittest.mock import AsyncMock, patch
+        from core import migrate_datastore
+
+        with patch("sys.argv", ["migrate_datastore"]), patch("builtins.print"), patch.object(
+            migrate_datastore, "migrate", AsyncMock(return_value={"failed": 1, "total": 3})
+        ), self.assertRaises(SystemExit) as caught:
+            await migrate_datastore.main()
+        self.assertEqual(caught.exception.code, 1)
 
 
 if __name__ == "__main__":

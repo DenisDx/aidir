@@ -3,9 +3,9 @@
 This index describes document responsibilities, not implementation status.
 Proposals may include both planned and completed work; consult each document.
 
-Document precedence: `SPEC_.md` is the editable overlay over `SPEC.md` and wins
-when they disagree. The user periodically merges it into `SPEC.md`. Only the
-highest-numbered `proposal_updateN.md` is open; older `proposal_update*` files
+Document precedence: approved provisions in `SPEC_.md` supersede the
+corresponding provisions of `SPEC.md`. The user handles consolidation. Only the
+highest-numbered `proposal_updateN.md` can be open; older `proposal_update*` files
 are closed. Non-update proposals keep their own status. Deferred work lives in
 `ROADMAP.md`.
 
@@ -33,7 +33,8 @@ The local documents of this checkout:
 
 The scoped specifications of this project live in the `spec/` directory, one
 document per topic. The `spec/<topic>.md` path is the established location and
-is kept as it is; a flat `spec_<name>.md` file is not used here.
+is kept as it is. The root-level OpenAIx and timeout contracts below also
+remain authoritative for their respective topics.
 
 | Document | Responsibility |
 |---|---|
@@ -45,7 +46,7 @@ is kept as it is; a flat `spec_<name>.md` file is not used here.
 | [spec/operations.md](spec/operations.md) | Installation, systemd, Docker/Compose, nginx, the doctor, the cron cycle, the logs, the audit retention, the operational test protocol. |
 | [openaix_spec.md](openaix_spec.md) | OpenAIx protocol extensions and request/response contracts (normative). |
 | [spec_timeouts.md](spec_timeouts.md) | Queue, execution, outbound-call, and restart timeout semantics (normative). |
-| [aiset/SPEC_.md](aiset/SPEC_.md) | Complete editable aiset specification, maintained in the separately tracked/ignored aiset directory; finalized as SPEC.md later. |
+| [aiset/SPEC.md](aiset/SPEC.md), [aiset/SPEC_.md](aiset/SPEC_.md), [aiset/SPEC_service.md](aiset/SPEC_service.md) | Library baseline, approved amendments, and versioned service/transport contract in the pinned Git submodule. |
 
 ## Project and workflow
 
@@ -95,16 +96,21 @@ is kept as it is; a flat `spec_<name>.md` file is not used here.
 
 ## Specifications and integration guide
 
+The library-side audit handoff lives at `aiset/local_proposal_aiset1.md`
+in this checkout only. The tracked host findings are in [proposal_1.md](proposal_1.md).
+
 | Document | Responsibility |
 |---|---|
 | [aiset/proposal_improvement_aidir.md](aiset/proposal_improvement_aidir.md) | Changes the aiset library needed for this integration, ranked, each with a reproduction; all implemented in the library. |
-| [aiset/proposal_improvement2.md](aiset/proposal_improvement2.md) | Further changes the aiset library needs, written after the first round landed; not applied, aiset is a separate project. |
+| [aiset/proposal_improvement2.md](aiset/proposal_improvement2.md) | Second round of library integration changes; the library maintains its own implementation records. |
 | [searxng_integration.md](searxng_integration.md) | SearXNG deployment and aidir configuration instructions. |
 
 ## Proposals and refactoring plans
 
 | Document | Responsibility |
 |---|---|
+| [proposal_1.md](proposal_1.md) | Host audit findings and acceptance checks after the aiset update; independent of the library's similarly named proposal. |
+| [proposal_recources.md](proposal_recources.md) | Observed resource availability, peer monitoring and scheduler integration. |
 | [before_tools_worker.md](before_tools_worker.md) | Pre-tool-call context-processing hook. Deferred; see SPEC.md §14.4. |
 | [proposal_update1.md](proposal_update1.md) | Closed first work list: the 45 confirmed defects and design gaps from SPEC.md §14, each with its evidence, the proposed modification and its validation. |
 | [proposal_security_dashboard.md](proposal_security_dashboard.md) | Dashboard security panel, left of the system-health card, listing open security findings such as MCP without authentication. |

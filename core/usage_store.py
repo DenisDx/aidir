@@ -9,6 +9,7 @@ the envid, and of the speed profile, and the row is written immediately.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -156,11 +157,14 @@ class UsageStore:
         with self._lock:
             if self._connection is not None:
                 return
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                self.path.parent.chmod(0o700)
-            except OSError:
-                pass
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if str(self.path) != ":memory:":
+                # SQLite derives its journal permissions from the database file.
+                fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
             connection = sqlite3.connect(
                 str(self.path),
                 timeout=5.0,
@@ -170,10 +174,6 @@ class UsageStore:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
-            try:
-                self.path.chmod(0o600)
-            except OSError:
-                pass
             self._connection = connection
             self._migrate()
 

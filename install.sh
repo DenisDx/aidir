@@ -166,11 +166,11 @@ ensure_aiset_checkout() {
     # will never be updated by `git submodule update`, so register it here.
     if command -v git &>/dev/null \
       && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree &>/dev/null \
-      && [[ -f "$SCRIPT_DIR/.gitmodules" ]] \
-      && git -C "$SCRIPT_DIR" submodule status 2>/dev/null | grep -q "^-"; then
-      info "aiset is present but not registered as a submodule; registering it…"
-      git -C "$SCRIPT_DIR" submodule init \
-        || warn "Could not register the aiset submodule; run: git -C \"$SCRIPT_DIR\" submodule init"
+      && [[ -f "$SCRIPT_DIR/.gitmodules" ]]; then
+      git -C "$SCRIPT_DIR" submodule init -- aiset || die "Could not register the aiset submodule"
+      local checkout_status
+      checkout_status=$(git -C "$SCRIPT_DIR" submodule status -- aiset) || die "Cannot verify the aiset pin"
+      [[ "$checkout_status" == " "* ]] || die "aiset does not match the recorded commit. Preserve any local work, then run: git submodule update --init --recursive -- aiset"
     fi
     info "aiset library present"
     return 0

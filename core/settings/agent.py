@@ -468,18 +468,21 @@ def _tool_content(name: str, result: dict[str, Any]) -> str:
 
 def _bounded_node(node: dict[str, Any], budget: list[int], depth: int = 0) -> Any:
     """Keep the tree structured and bounded by depth and a character budget."""
+    denied = node.get("access_denied", False)
+    # A mixed container denies its aggregate, not its individually authorized rows.
+    can_traverse = not denied or (node.get("field") or {}).get("secret") is False
+    children = [*node.get("children", []), *node.get("items", [])] if can_traverse else []
     entry: dict[str, Any] = {
         "path": node.get("path"),
         "type": node.get("type"),
         "kind": node.get("kind"),
         "exists": node.get("exists"),
-        "value_text": node.get("value_text"),
-        "access_denied": node.get("access_denied", False),
+        "value_text": None if denied or children else node.get("value_text"),
+        "access_denied": denied,
         "capabilities": node.get("capabilities"),
         "children": [],
     }
     budget[0] -= _size(entry)
-    children = list(node.get("children") or []) + list(node.get("items") or [])
     if depth >= MAX_TREE_DEPTH:
         if children:
             entry["truncated"] = True

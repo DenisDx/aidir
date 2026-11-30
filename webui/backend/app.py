@@ -2043,7 +2043,6 @@ def create_app(
 
         try:
             runtime = get_runtime()
-            runtime.refresh()
             applied = await core.reload_config()
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2051,11 +2050,17 @@ def create_app(
             log("webui", "error", f"Settings reload failed for user {session['login']}: {exc}", "control")
             raise HTTPException(status_code=500, detail=f"Failed to reload settings: {exc}") from exc
 
+        if not applied["ok"]:
+            if "error" in applied:
+                raise HTTPException(status_code=422, detail=applied["error"])
+            raise HTTPException(status_code=500, detail={
+                key: value for key, value in applied.items() if key.endswith("_error")
+            })
         log("webui", "info", f"Settings reloaded by user {session['login']}", "control")
         return {
             "ok": True,
             "revision": runtime.load("main").revision,
-            "restart_required": (applied or {}).get("restart_required", []),
+            "restart_required": applied["restart_required"],
         }
 
     # ── Static files ──────────────────────────────────────────────────────────

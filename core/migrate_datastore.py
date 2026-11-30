@@ -57,7 +57,6 @@ async def _copy_key(source, dest, key: str) -> str:
         if value is not None:
             await dest.set(key, value)
     elif key_type == "hash":
-        raw = await source.hgetall(key)
         if ":task:" in key:
             namespace, _, task_id = key.rpartition(":task:")
             source_store = TaskStore(source, namespace)
@@ -73,8 +72,10 @@ async def _copy_key(source, dest, key: str) -> str:
                 await dest.hset(key, mapping=full)
                 await dest.delete(dest_store.body_key(task_id))
                 await dest.hdel(key, "body_format")
-        elif raw:
-            await dest.hset(key, mapping=raw)
+        else:
+            raw = await source.hgetall(key)
+            if raw:
+                await dest.hset(key, mapping=raw)
     elif key_type == "set":
         members = await source.smembers(key)
         if members:
@@ -87,8 +88,10 @@ async def _copy_key(source, dest, key: str) -> str:
         rows = await source.lrange(key, 0, -1)
         if rows:
             await dest.rpush(key, *rows)
+    elif key_type == "none":
+        return "skip"
     else:
-        return key_type
+        raise ValueError(f"Unsupported Redis type: {key_type}")
 
     pttl = await source.pttl(key)
     if pttl and pttl > 0:
@@ -182,6 +185,8 @@ async def main() -> None:
         dry_run=args.dry_run,
     )
     print("migration counters:", counts)
+    if counts["failed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

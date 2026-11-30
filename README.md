@@ -53,6 +53,12 @@ initialise it once, or simply run `./install.sh`, which performs this step:
 git submodule update --init --recursive
 ```
 
+After updating aidir, use the same command to synchronize an existing checkout.
+The installer refuses a different aiset commit rather than overriding local work.
+If the host venv has a separately installed copy of aiset, point it at the
+same checkout with `venv/bin/python -m pip install -e ./aiset`. Restart aidir
+after updating the library so the running process uses the new code.
+
 Optional config template selection:
 
 ```bash
@@ -96,8 +102,9 @@ running and starts after the next service restart.
 
 The shared cross-project settings library, aiset, lives in the
 [aiset directory](aiset/) and is a **separate project with its own history**,
-consumed as a Git submodule pinned to one commit. Its complete draft is in
-[aiset/SPEC_.md](aiset/SPEC_.md) and the integration plan for this project is in
+consumed as a Git submodule pinned to one commit. Its [specification](aiset/SPEC.md),
+[amendments](aiset/SPEC_.md) and [service contract](aiset/SPEC_service.md)
+belong to the library; the integration plan for this project is in
 [plan_aiset_integration.md](plan_aiset_integration.md). See
 [DOCUMENTS.md](DOCUMENTS.md) for the project document index.
 
@@ -306,8 +313,10 @@ the only implementation:
   silently accepted;
 - comments, quoting and `${VAR}` placeholders survive every write; everything
   else in the file is preserved byte for byte;
-- credentials keep their placeholder in the file and are shown only to a session
-  whose account holds the secret permission;
+- credentials keep their placeholder in the file. In both the source and
+  effective views, users without secret-read permission can inspect public
+  fields alongside a secret, but not the secret or the enclosing object's
+  combined value;
 - `config.json5.lock`, `config.json5.back…` and `config.json5.conflicted.*.back`
   appear next to the file (write lock, backup chain, preserved rejected copies),
   and a rejected external edit is restored instead of being served;
@@ -323,8 +332,8 @@ the only implementation:
 - the `ai` section of `config.json5` configures the assistant. `ai.model`
   defaults to `local-only`, a model that answers from this machine or from
   192.168.1.110 and never leaves the network. The assistant's own principal
-  holds read and validate permissions only, so it cannot read a secret value even
-  if it is asked to;
+  holds read and validate permissions only: it can inspect public settings,
+  but it cannot read secrets or commit changes;
 - the editor's JS and CSS are served by the library, not copied into
   `webui/frontend/`. The page requests them from `/api/settings/assets/`, so they
   travel the same route nginx already forwards to the WebUI backend;
@@ -339,18 +348,17 @@ the only implementation:
   Each node can still be edited as raw source, and a change is staged until
   **Save** commits the whole batch.
 
-There is no endpoint that returns the whole resolved configuration any more:
-it included every substituted credential. Use the tree snapshot, which honours
-the secret permission.
+The old `/api/config` whole-file export is gone. The editor uses tree snapshots
+instead.
 
 Validate the descriptors and the shipped files at any time:
 
 ```bash
-# descriptor grammar (must print nothing and exit 0)
-aiset/.venv/bin/aiset validate-descriptor config.descriptor.json5 --strict \
-    --typedef config.types.json5
+# descriptor grammar (must print valid: True and exit 0)
+PYTHONPATH=aiset/src venv/bin/python -m aiset.cli validate-descriptor \
+    config.descriptor.json5 --strict --typedef config.types.json5 --format text
 
-# both shipped configuration files against their descriptor
+# the active configuration, shipped template and worker defaults
 venv/bin/python -m unittest -v test_config_descriptor.py
 
 # the host adapter
@@ -597,16 +605,17 @@ are quarantined, while persisted running tasks are marked failed with
 
 ### Datastore: Redis or Dragonfly
 
-Plain Redis remains the default and needs no changes: the application keeps
-using one Redis hash per task, and data written before the split layout is read
-transparently.
+Plain Redis remains the default. Redis and Dragonfly use the same task layout
+and can read older inline hashes without migration.
 
 Finished tasks are written in a split layout: the task hash keeps small
 metadata, while `payload`, `result`, `upstream_response` and
 `llm_call_history` move to one compressed string key
 (`<instance>:taskbody:<id>`). Cron converts terminal tasks written by older
 versions in batches (`tasks.body_offload_batch`). The compression level is
-`tasks.body_compression_level` (0 disables compression).
+`tasks.body_compression_level` (0 disables compression without discarding the
+body). Do not set `tasks.body_storage: false` to select the old layout: the
+current writer and cron conversion discard the body in that mode.
 
 This layout lets Dragonfly move cold bodies to an SSD while keys and metadata
 stay in RAM. `install.sh` asks which backend to use and keeps the choice in
@@ -616,16 +625,20 @@ Dragonfly requires a memory lock limit and `seccomp=unconfined` because SSD
 tiering uses io_uring. The RAM budget is `redis.maxmemory` (`REDIS_MAXMEMORY`),
 for example `3gb`; it is not a capacity limit because bodies can live on disk.
 
-To convert an existing Redis installation, start Dragonfly on a second port and
-copy the data while the old server is still running:
+To convert an existing Redis installation, back it up, stop writers (including
+cron), keep the source datastore running, and use an empty destination database
+on a second port:
 
 ```bash
 python -m core.migrate_datastore \
   --source-port 6379 --dest-port 6380
 ```
 
-The tool preserves TTLs, copies every key type used by aidir, and writes
-terminal task bodies in the split compressed layout.
+The tool copies strings, hashes, sets, sorted sets and lists, and writes
+terminal task bodies in the split layout. A key-copy error makes the command
+exit nonzero. Check counts, sampled bodies and expirations before switching
+traffic. Do not retry into a partially populated destination; the remaining
+migration limitations are listed in [proposal_1.md](proposal_1.md).
 
 ### llama.cpp providers
 

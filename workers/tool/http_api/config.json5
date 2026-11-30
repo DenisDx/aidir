@@ -1,0 +1,8 @@
+{
+  // Enable the worker and configure its connectors in the root settings.
+  "enabled": false,
+  "request_timeout": 30,
+  "user_agent": "aidir-http-api/1.0",
+  "max_response_chars": 50000,
+  "connectors": {}
+}

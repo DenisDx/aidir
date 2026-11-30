@@ -1719,6 +1719,7 @@
             min_length: 1,
             apply: "restart",
             description: "Timezone the calendar windows and the displayed periods use",
+            env: { allowed: true, convert: "string" },
             ui: { placeholder: "UTC" },
           },
           currency: {

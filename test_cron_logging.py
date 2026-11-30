@@ -289,7 +289,7 @@ class TestCronLogging(unittest.TestCase):
         asyncio.run(cron.run_loop_workers_cycle(redis, core=live_core))
 
         self.assertEqual(live_core.called_with, 0)
-        self.assertEqual(redis.data["aidir111:cron:loop_workers:start"], "0")
+        self.assertEqual(redis.data[f"{cron.config.get('instance')}:cron:loop_workers:start"], "0")
 
     def test_main_runs_remaining_jobs_when_one_fails(self) -> None:
         """Keeps running remaining cron jobs even if one of them raises an exception."""
@@ -374,7 +374,7 @@ class TestCronLogging(unittest.TestCase):
             "keep_alive",
         ])
         self.assertTrue(redis.closed)
-        self.assertNotIn("aidir111:cron:last_success_at", redis.data)
+        self.assertNotIn(f"{cron.config.get('instance')}:cron:last_success_at", redis.data)
 
     def test_main_records_heartbeat_after_successful_cycle(self) -> None:
         """Records one heartbeat only when every cron job completes successfully."""
@@ -429,7 +429,7 @@ class TestCronLogging(unittest.TestCase):
             for name, original in originals.items():
                 setattr(cron, name, original)
 
-        self.assertIn("aidir111:cron:last_success_at", redis.data)
+        self.assertIn(f"{cron.config.get('instance')}:cron:last_success_at", redis.data)
 
 
 class TestKeepAliveWindow(unittest.TestCase):

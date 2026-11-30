@@ -274,7 +274,7 @@ async def offload_task_bodies(redis: aioredis.Redis) -> None:
         redis,
         namespace,
         limit=batch,
-        compression_level=_to_int(config.get("tasks.body_compression_level") or 6, 6),
+        compression_level=_to_int(config.get("tasks.body_compression_level", 6), 6),
         enabled=bool(config.get("tasks.body_storage", True)),
     )
     if result.get("offloaded"):

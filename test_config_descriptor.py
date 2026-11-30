@@ -155,6 +155,7 @@ def _build_service(document_id: str, descriptor: Path, config: Path) -> Service:
     import tempfile
 
     temp_dir = Path(tempfile.mkdtemp(prefix="aidir-descriptor-test-"))
+    unittest.addModuleCleanup(shutil.rmtree, temp_dir)
     target = temp_dir / config.name
     shutil.copyfile(config, target)
     service = Service(Settings())
@@ -237,7 +238,7 @@ class DocumentLoadTests(unittest.TestCase):
         result = service.load("main", principal=Principal.demo())
         self.assertFalse(result.invalid_on_disk, result.reason)
         self.assertEqual(
-            [issue for issue in result.issues if issue.get("severity") == "error"],
+            [issue for issue in result.issues if issue.severity == "error"],
             [],
             result.issues,
         )
@@ -247,7 +248,7 @@ class DocumentLoadTests(unittest.TestCase):
         result = service.load("main", principal=Principal.demo())
         self.assertFalse(result.invalid_on_disk, result.reason)
         self.assertEqual(
-            [issue for issue in result.issues if issue.get("severity") == "error"],
+            [issue for issue in result.issues if issue.severity == "error"],
             [],
             result.issues,
         )
@@ -265,7 +266,7 @@ class DocumentLoadTests(unittest.TestCase):
                 )
                 self.assertFalse(result.invalid_on_disk, result.reason)
                 self.assertEqual(
-                    [i for i in result.issues if i.get("severity") == "error"], [], result.issues
+                    [i for i in result.issues if i.severity == "error"], [], result.issues
                 )
 
 
@@ -293,7 +294,7 @@ class LegacyFieldTests(unittest.TestCase):
             path.write_text(legacy, encoding="utf-8")
             service = _build_service("main", ROOT_DESCRIPTOR, path)
             result = service.load("main", principal=Principal.demo())
-            errors = [i for i in result.issues if i.get("severity") == "error"]
+            errors = [i for i in result.issues if i.severity == "error"]
         self.assertFalse(result.invalid_on_disk, result.reason)
         self.assertEqual(errors, [], result.issues)
 
@@ -383,7 +384,7 @@ class CoverageTests(unittest.TestCase):
                 result = service.load("main", principal=Principal.demo())
                 self.assertFalse(result.invalid_on_disk, result.reason)
                 self.assertEqual(
-                    [i for i in result.issues if i.get("severity") == "error"], [], result.issues
+                    [i for i in result.issues if i.severity == "error"], [], result.issues
                 )
 
     def test_every_placeholder_variable_has_a_test_value(self):
@@ -409,16 +410,24 @@ class CoverageTests(unittest.TestCase):
 class SecretTests(unittest.TestCase):
     """A secret subtree is denied as a whole, never redacted field by field."""
 
-    def test_secret_subtree_is_denied_without_permission(self):
-        service = _build_service("main", ROOT_DESCRIPTOR, ROOT_CONFIG)
+    def test_secret_row_and_parent_source_hide_password_but_keep_host(self):
+        """A viewer can inspect the host, never the password or its template."""
+        service = _build_service("main", ROOT_DESCRIPTOR, ROOT_EXAMPLE)
         service.load("main", principal=Principal.demo())
         principal = Principal(
             id="no-secret", permissions=frozenset({"settings_read_source", "settings_read_effective"})
         )
-        tree = service.tree("main", "/redis", view="source", principal=principal)
-        redis = tree["node"]
-        self.assertTrue(redis["access_denied"])
-        self.assertIsNone(redis["value_text"])
+        for view in ("source", "effective"):
+            with self.subTest(view=view):
+                node = service.tree("main", "/redis", view=view, principal=principal)["node"]
+                rows = {child["path"]: child for child in node["children"]}
+                self.assertFalse(rows["/redis/host"]["access_denied"])
+                self.assertIsNotNone(rows["/redis/host"]["value_text"])
+                self.assertTrue(rows["/redis/password"]["access_denied"])
+                self.assertIsNone(rows["/redis/password"]["value_text"])
+                snapshot = str(node)
+                self.assertFalse(TEST_ENV["REDIS_PASSWORD"] in snapshot, "resolved fixture secret in tree")
+                self.assertFalse("REDIS_PASSWORD" in snapshot, "stored fixture secret template in tree")
 
     def test_secret_subtree_is_readable_with_permission(self):
         service = _build_service("main", ROOT_DESCRIPTOR, ROOT_CONFIG)
@@ -451,8 +460,9 @@ class WriteTests(unittest.TestCase):
         import tempfile
 
         temp_dir = Path(tempfile.mkdtemp(prefix="aidir-descriptor-write-"))
+        self.addCleanup(shutil.rmtree, temp_dir)
         target = temp_dir / "config.json5"
-        shutil.copyfile(ROOT_CONFIG, target)
+        shutil.copyfile(ROOT_EXAMPLE, target)
         service = Service(Settings())
         service.register(
             "main",
@@ -475,7 +485,7 @@ class WriteTests(unittest.TestCase):
 
         text = target.read_text(encoding="utf-8")
         self.assertIn('"level": "debug"', text)
-        self.assertIn("${AIDIR_INSTANCE:-aidir111}", text)
+        self.assertIn("${AIDIR_INSTANCE:-aidir1}", text)
         self.assertIn("// Run periodic maintenance", text)
         self.assertEqual(result.application_state, "applied")
 
