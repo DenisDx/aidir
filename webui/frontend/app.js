@@ -625,6 +625,41 @@ function renderResourceSensors(resource) {
   return chips.length ? `<div class="resource-sensors">${chips.join('')}</div>` : '';
 }
 
+function resourceProblemState(resource) {
+  const messages = [];
+  let critical = false;
+  const availability = resource.availability || {};
+  if (availability.error) {
+    critical = true;
+    messages.push(`Availability: ${availability.error}`);
+  } else if (availability.status === 'error') {
+    critical = true;
+    messages.push('Availability probe failed');
+  }
+
+  resourceSensors(resource).forEach(sensor => {
+    const name = sensor.label || sensor.id || 'sensor';
+    if (sensor.error) {
+      messages.push(`${name}: ${sensor.error}`);
+    } else if (sensor.status === 'error') {
+      messages.push(`${name}: sensor failed`);
+    } else if (sensor.status === 'alert') {
+      messages.push(`${name}: threshold alert`);
+    }
+  });
+
+  (resource.startup_errors || []).forEach(error => {
+    critical = true;
+    const name = error.model_id || error.provider_id || 'model startup';
+    messages.push(`${name}: ${error.message || error.code || 'startup failed'}`);
+  });
+  const uniqueMessages = Array.from(new Set(messages));
+  return {
+    critical,
+    messages: uniqueMessages,
+  };
+}
+
 function renderResources(resources) {
   const body = $('resources-body');
   if (!body) return;
@@ -684,10 +719,18 @@ function renderResources(resources) {
     const consumersCell = consumers + softConsumers + startupErrors || '<span style="color:var(--muted)">—</span>';
     const sensorsCell = renderResourceSensors(r) || '<span style="color:var(--muted)">—</span>';
     const resourceUse = resolveResourceUse(r);
+    const problemState = resourceProblemState(r);
+    const resourceStateClass = problemState.critical ? 'is-critical' : 'is-degraded';
+    const resourceStateLabel = problemState.critical ? 'RESOURCE ERROR' : 'RESOURCE DEGRADED';
+    const resourceError = problemState.messages.length
+      ? `<div class="resource-error-banner ${resourceStateClass}" role="alert"><strong>${resourceStateLabel}</strong><span>${escapeHtml(problemState.messages.join(' · '))}</span></div>`
+      : '';
 
     const tr = document.createElement('tr');
+    tr.classList.toggle('resource-row-error', problemState.critical);
+    tr.classList.toggle('resource-row-degraded', problemState.messages.length > 0 && !problemState.critical);
     tr.innerHTML = `
-      <td>${escapeHtml(r.id || '—')}</td>
+      <td>${resourceError}${escapeHtml(r.id || '—')}</td>
       <td>${escapeHtml(r.type || '—')}${(r.devices || []).length ? `<div style="color:var(--muted)">GPU ${escapeHtml(r.devices.join(', '))}</div>` : ''}</td>
       <td><input type="checkbox" data-resource-use ${resourceUse.use ? 'checked' : ''} ${resourceUse.pending ? 'disabled' : ''} aria-label="Use resource ${escapeHtml(r.id || '')}"></td>
       <td>${escapeHtml(usageParts.join(' | ') || '—')}</td>

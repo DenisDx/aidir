@@ -383,9 +383,11 @@ llama.cpp provider and retries one empty OpenAI-compatible response. See
 
 Each resource may optionally define `monitoring`. aidir runs each configured
 sensor command at `poll_interval` seconds, parses one numeric value, and shows
-the latest value and alert/error state on the Resources panel. Commands run as
-the aidir service user; only trusted administrators must be able to edit the
-configuration.
+the latest value and alert/error state on the Resources panel. Availability
+and model-startup failures get a prominent `RESOURCE ERROR` banner. Failures
+limited to sensors or threshold alerts get `RESOURCE DEGRADED`, because the
+resource can still be schedulable. Both states highlight the row. Commands run
+as the aidir service user; only trusted administrators must be able to edit the configuration.
 
 ```json5
 {

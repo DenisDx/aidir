@@ -214,6 +214,39 @@
   .sensor-chip.is-alert .sensor-chip-value { color: var(--err); }
   .sensor-chip.is-error { border-color: rgba(240, 165, 0, 0.55); }
   .sensor-chip.is-error .sensor-chip-value { color: var(--warn); }
+  .resource-row-error td {
+    background: rgba(224, 85, 85, 0.09);
+    border-top: 1px solid rgba(224, 85, 85, 0.55);
+    border-bottom-color: rgba(224, 85, 85, 0.55);
+  }
+  .resource-row-degraded td {
+    background: rgba(240, 165, 0, 0.07);
+    border-top: 1px solid rgba(240, 165, 0, 0.45);
+    border-bottom-color: rgba(240, 165, 0, 0.45);
+  }
+  .resource-error-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 180px;
+    margin-bottom: 7px;
+    padding: 7px 9px;
+    border: 2px solid var(--err);
+    border-radius: 5px;
+    background: #661f2a;
+    color: #fff;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  .resource-error-banner strong {
+    color: #fff;
+    font-size: 12px;
+    letter-spacing: .08em;
+  }
+  .resource-error-banner.is-degraded {
+    border-color: var(--warn);
+    background: #59400f;
+  }
 
   .badge {
     display: inline-block; padding: 2px 8px; border-radius: 20px;
