@@ -382,8 +382,11 @@ class Resource:
         if match is None:
             return False
 
-        if self._availability_state.get("source") in {"command", "peer"}:
+        availability_source = self._availability_state.get("source")
+        if availability_source == "peer":
             return self._availability_state.get("status") == "ok"
+        if availability_source == "command" and self._availability_state.get("status") == "ok":
+            return True
 
         soft = self._compute_soft_used()
         matched_resources = match.get("resources") or {}

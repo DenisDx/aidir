@@ -171,17 +171,30 @@ class Scheduler:
                         or ""
                     ).strip()
                     requested_provider_id = self._resolve_task_provider_id(task, worker.id)
-                    if reqs and self._resource_monitor and not await self._resource_monitor.refresh_required_availability(reqs):
-                        task.next_retry_at = time.time() + 1
-                        deferred_tasks.append(task)
-                        self._note_deferral(task, "the measured availability of a resource is unavailable")
-                        self._log_deferral(
-                            task,
-                            "resource_probe_unavailable",
-                            f"Task {task.id} delayed: resource availability probe failed",
+                    local_reqs = self._resources.local_admission_requirements(reqs) if self._resources else reqs
+                    if reqs and self._resource_monitor:
+                        availability_ok = await self._resource_monitor.refresh_required_availability(reqs)
+                        reusable_after_probe_failure = bool(
+                            not availability_ok
+                            and self._resources
+                            and requested_model_id
+                            and self._resources.check_available_for_reuse(
+                                local_reqs,
+                                requested_model_id,
+                                requested_provider_id,
+                            )
                         )
-                        task_id = await self._queue.pop_next(task_type)
-                        continue
+                        if not availability_ok and not reusable_after_probe_failure:
+                            task.next_retry_at = time.time() + 1
+                            deferred_tasks.append(task)
+                            self._note_deferral(task, "the measured availability of a resource is unavailable")
+                            self._log_deferral(
+                                task,
+                                "resource_probe_unavailable",
+                                f"Task {task.id} delayed: resource availability probe failed",
+                            )
+                            task_id = await self._queue.pop_next(task_type)
+                            continue
                     remote_ok, remote_kind, remote_reason = await self._remote_route_status(
                         task,
                         requested_provider_id,
@@ -199,7 +212,6 @@ class Scheduler:
                         )
                         task_id = await self._queue.pop_next(task_type)
                         continue
-                    local_reqs = self._resources.local_admission_requirements(reqs) if self._resources else reqs
                     model_admission = None
                     model_slot_acquired = False
                     model_max = 1

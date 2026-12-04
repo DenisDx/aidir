@@ -478,7 +478,10 @@ async function loadTasks() {
     const modelDetails = modelMeta.length
       ? `<div style="color:var(--muted);font-size:11px">${escapeHtml(modelMeta.join(' · '))}</div>`
       : '';
-    const instanceLabel = t.instance || '—';
+    const queueInstance = t.instance || '—';
+    const instanceLabel = t.route_provider_id
+      ? `${queueInstance} → ${t.route_provider_id}`
+      : queueInstance;
     const remoteBadge = isRemote ? ' <span class="badge badge-running">remote</span>' : '';
     // Why a waiting task waits, so the operator sees where it is stuck.
     let waitingCell = '—';

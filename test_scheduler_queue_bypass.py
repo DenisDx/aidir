@@ -337,6 +337,53 @@ class TestSchedulerQueueBypass(unittest.IsolatedAsyncioTestCase):
         self.assertIn(task, queue._queued)
         self.assertEqual(resources.snapshot()[0]["availability"]["status"], "error")
 
+    async def test_loaded_model_runs_when_command_availability_probe_fails(self) -> None:
+        """Reuse a tracked warm model when a hardware sensor is temporarily unavailable."""
+        task = Task_agent(payload={"model": "m"}, stream=False)
+        task.resource_requirements = {"gpu": {"VRAM": 10}}
+        task.config = {
+            "route": {
+                "resolved_provider": "p",
+                "resolved_model": "m",
+            },
+        }
+        queue = _Queue([task])
+        resources = Resources([{
+            "id": "gpu",
+            "type": "cuda",
+            "limits": {"VRAM": 10},
+            "availability": {
+                "command": "nvidia-smi",
+                "metric": "VRAM",
+            },
+        }])
+        await resources.get("gpu").release(
+            {"VRAM": 10},
+            model_id="m",
+            provider_id="p",
+            persistent=True,
+        )
+        monitor = ResourceMonitor(resources)
+        monitor._run_command = AsyncMock(return_value="unavailable")  # type: ignore[method-assign]
+        started = asyncio.Event()
+        worker = _Worker(started)
+        scheduler = Scheduler(
+            queue=queue,
+            workers={worker.id: worker},
+            resources=resources,
+            resource_monitor=monitor,
+        )
+
+        scheduler_task = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+        finally:
+            scheduler.stop()
+            await scheduler_task
+
+        self.assertEqual(worker.executed, [task.id])
+        self.assertEqual(resources.snapshot()[0]["availability"]["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
