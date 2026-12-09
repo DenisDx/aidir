@@ -46,6 +46,7 @@ class Resources:
         self._admission_lock = asyncio.Lock()
         self._admission_locks: dict[str, asyncio.Lock] = {}
         self._model_active: dict[tuple[str, str], int] = {}
+        self._model_active_consumers: dict[str, tuple[str, str]] = {}
         # Admission slots for models whose maxConcurrentRequests is 1. A slot is
         # held from scheduler admission until the task releases its resources,
         # so a second task cannot pass while the first model is still loading.
@@ -67,12 +68,14 @@ class Resources:
                 yield
             return
         locks = [self._admission_locks.setdefault(resource_id, asyncio.Lock()) for resource_id in resource_ids]
-        for lock in locks:
-            await lock.acquire()
+        acquired: list[asyncio.Lock] = []
         try:
+            for lock in locks:
+                await lock.acquire()
+                acquired.append(lock)
             yield
         finally:
-            for lock in reversed(locks):
+            for lock in reversed(acquired):
                 lock.release()
 
     def apply_config(self, items: list[dict] | None = None) -> dict:
@@ -204,6 +207,7 @@ class Resources:
         """Return True when all resources can reuse the same warm model without unload."""
         reqs = requirements or {}
         mid = str(model_id or "").strip()
+        mid = self.canonical_model_id(str(provider_id or ""), mid)
         if not mid:
             return False
         for rid, need in reqs.items():
@@ -269,9 +273,10 @@ class Resources:
                     bucket[str(metric)] = bucket.get(str(metric), 0) + int(amount)
         return out
 
-    def _find_model_cfg(self, provider_id: str, model_id: str) -> dict | None:
+    def _find_model_cfg(self, provider_id: str, model_id: str, full_config: dict | None = None) -> dict | None:
         """Return the configured model entry for a concrete provider/model."""
-        providers = (((self._full_config or {}).get("models") or {}).get("providers") or {})
+        config = self._full_config if full_config is None else full_config
+        providers = (((config or {}).get("models") or {}).get("providers") or {})
         provider = providers.get(provider_id) if isinstance(providers, dict) else None
         if not isinstance(provider, dict):
             return None
@@ -281,6 +286,11 @@ class Resources:
             if model_id in {model.get("id"), model.get("name"), model.get("alias")}:
                 return model
         return None
+
+    def canonical_model_id(self, provider_id: str, model_id: str, full_config: dict | None = None) -> str:
+        """Resolve a provider-local model id, name or alias to its configured id."""
+        model = self._find_model_cfg(provider_id, model_id, full_config) or {}
+        return str(model.get("id") or model_id or "").strip()
 
     def validate_model_parallel_config(self) -> list[str]:
         """Return configuration errors for models that enable parallel sessions."""
@@ -323,24 +333,27 @@ class Resources:
         session = self._normalize_requirements(model.get("sessionResources") or {})
         return maximum, session
 
-    @staticmethod
-    def _base_consumer_id(provider_id: str, model_id: str) -> str:
+    def _base_consumer_id(self, provider_id: str, model_id: str) -> str:
         """Return the stable consumer id of one model's base reservation."""
-        return f"base:{provider_id}:{model_id}"
+        return f"base:{provider_id}:{self.canonical_model_id(provider_id, model_id)}"
 
     def model_active_count(self, provider_id: str, model_id: str) -> int:
         """Return the number of active requests for one concrete model."""
-        return int(self._model_active.get((str(provider_id or ""), str(model_id or "")), 0))
+        return int(self._model_active.get((str(provider_id or ""), self.canonical_model_id(provider_id, model_id)), 0))
 
-    def mark_model_started(self, provider_id: str, model_id: str) -> int:
-        """Increment and return the active request count of one model."""
-        key = (str(provider_id or ""), str(model_id or ""))
+    def mark_model_started(self, provider_id: str, model_id: str, consumer_id: str = "") -> int:
+        """Count a model request and optionally record its task/worker owner."""
+        key = (str(provider_id or ""), self.canonical_model_id(provider_id, model_id))
+        if consumer_id:
+            self._model_active_consumers[consumer_id] = key
         self._model_active[key] = int(self._model_active.get(key, 0)) + 1
         return self._model_active[key]
 
-    def mark_model_finished(self, provider_id: str, model_id: str) -> int:
+    def mark_model_finished(self, provider_id: str, model_id: str, consumer_id: str = "") -> int:
         """Decrement and return the active request count of one model."""
-        key = (str(provider_id or ""), str(model_id or ""))
+        key = (str(provider_id or ""), self.canonical_model_id(provider_id, model_id))
+        if consumer_id:
+            key = self._model_active_consumers.pop(consumer_id, key)
         remaining = max(0, int(self._model_active.get(key, 0)) - 1)
         if remaining:
             self._model_active[key] = remaining
@@ -353,22 +366,63 @@ class Resources:
         maximum, _ = self.model_parallel_config(provider_id, model_id)
         if maximum > 1:
             return True
-        key = (str(provider_id or ""), str(model_id or ""))
-        held = int(self._model_slots.get(key, 0)) + self.model_active_count(provider_id, model_id)
+        key = (str(provider_id or ""), self.canonical_model_id(provider_id, model_id))
+        held = max(int(self._model_slots.get(key, 0)), self.model_active_count(provider_id, model_id))
         return held < maximum
+
+    def model_admission_snapshot(self, provider_id: str, model_id: str) -> dict:
+        """Return model admission counts and task/worker owners without probing."""
+        model_id = self.canonical_model_id(provider_id, model_id)
+        key = (provider_id, model_id)
+        maximum, _ = self.model_parallel_config(provider_id, model_id)
+        active = self.model_active_count(provider_id, model_id)
+        reserved = int(self._model_slots.get(key, 0))
+        return {
+            "provider": provider_id,
+            "model": model_id,
+            "active_count": active,
+            "reserved_count": reserved,
+            "in_flight_count": max(active, reserved),
+            "max_concurrent_requests": maximum,
+            "unowned_active_count": max(0, active - sum(owner == key for owner in self._model_active_consumers.values())),
+            "unowned_reserved_count": max(0, reserved - sum(owner == key for owner in self._model_slot_consumers.values())),
+            "owners": [
+                {
+                    "consumer_id": consumer,
+                    "task_id": consumer.rsplit(":", 1)[0],
+                    "worker_id": consumer.rsplit(":", 1)[-1],
+                    "reserved": self._model_slot_consumers.get(consumer) == key,
+                    "active": self._model_active_consumers.get(consumer) == key,
+                }
+                for consumer in sorted({
+                    consumer
+                    for entries in (self._model_slot_consumers, self._model_active_consumers)
+                    for consumer, owner in entries.items()
+                    if owner == key
+                })
+            ],
+        }
 
     def _acquire_model_slot(self, provider_id: str, model_id: str, consumer_id: str) -> bool:
         """Reserve the single-request admission slot of a model, or refuse it."""
         maximum, _ = self.model_parallel_config(provider_id, model_id)
         if maximum > 1:
             return True
+
         if not self.model_slot_available(provider_id, model_id):
             return False
-        key = (str(provider_id or ""), str(model_id or ""))
+        key = (str(provider_id or ""), self.canonical_model_id(provider_id, model_id))
         self._model_slots[key] = int(self._model_slots.get(key, 0)) + 1
         if consumer_id:
             self._model_slot_consumers[consumer_id] = key
         return True
+
+    def model_admissions_snapshot(self) -> list[dict]:
+        """Return every held model admission, including admissions with no runner."""
+        return [
+            self.model_admission_snapshot(provider, model)
+            for provider, model in sorted(set(self._model_active) | set(self._model_slots))
+        ]
 
     def _release_model_slot(self, consumer_id: str) -> None:
         """Release the admission slot held by one consumer, if any."""
@@ -389,6 +443,7 @@ class Resources:
     ) -> bool:
         """Return whether the model's base footprint is resident on every required resource."""
         reqs = self._normalize_requirements(requirements)
+        model_id = self.canonical_model_id(provider_id, model_id)
         if not reqs:
             return False
         base_id = self._base_consumer_id(provider_id, model_id)
@@ -426,6 +481,7 @@ class Resources:
         """Return a model-aware admission decision without reserving anything."""
         reqs = self._normalize_requirements(requirements)
         reqs = self.local_admission_requirements(reqs)
+        model_id = self.canonical_model_id(provider_id, model_id)
         maximum, session = self.model_parallel_config(provider_id, model_id)
         session = self.local_admission_requirements(session)
         active = self.model_active_count(provider_id, model_id)
@@ -441,18 +497,23 @@ class Resources:
             "needed": {},
             "resource_ready": True,
             "resource_ready_after_unload": True,
+            "concurrency": self.model_admission_snapshot(provider_id, model_id),
         }
+        concurrency_blocked = (
+            active >= maximum
+            or (maximum <= 1 and not self.model_slot_available(provider_id, model_id))
+        )
         if not reqs:
-            if active >= maximum:
+            if concurrency_blocked:
                 result.update({"admission": "concurrency", "admissible_now": False})
-            return result
-
-        if active >= maximum:
-            result.update({"admission": "concurrency", "admissible_now": False, "admissible_after_unload": True})
             return result
 
         loaded = self.model_is_loaded(reqs, model_id, provider_id)
         result["model_loaded"] = loaded
+        if concurrency_blocked:
+            result.update({"admission": "concurrency", "admissible_now": False, "admissible_after_unload": True})
+            return result
+
         if maximum <= 1:
             needed = {} if loaded else reqs
             ready = loaded or self.check_available(reqs)
@@ -526,6 +587,7 @@ class Resources:
         """Atomically reserve the base and one session for a parallel model start."""
         reqs = self._normalize_requirements(requirements)
         reqs = self.local_admission_requirements(reqs)
+        model_id = self.canonical_model_id(provider_id, model_id)
         maximum, session = self.model_parallel_config(provider_id, model_id)
         session = self.local_admission_requirements(session)
         if maximum <= 1:
@@ -535,22 +597,25 @@ class Resources:
             if not admission.get("admissible_now"):
                 return admission
             base_id = self._base_consumer_id(provider_id, model_id)
-            for resource_id, metrics in reqs.items():
-                resource = self._items.get(resource_id)
-                if resource is None:
-                    return admission
-                if base_id not in resource.consumers:
-                    await resource.reserve_blind(
-                        metrics,
-                        consumer_id=base_id,
-                        model_id=model_id,
-                        provider_id=provider_id,
-                    )
-            for resource_id, metrics in session.items():
-                resource = self._items.get(resource_id)
-                if resource is not None:
-                    await resource.reserve_active(metrics, consumer_id=consumer_id)
-            self.mark_model_started(provider_id, model_id)
+            rollback: list[tuple[Resource, str, str | None, str | None]] = []
+            try:
+                for resource_id, metrics in reqs.items():
+                    resource = self._items[resource_id]
+                    if base_id not in resource.consumers:
+                        warm = resource.is_available_for_reuse(metrics, model_id, provider_id)
+                        rollback.append((resource, base_id, model_id if warm else None, provider_id))
+                        await resource.reserve_blind(
+                            metrics, consumer_id=base_id, model_id=model_id, provider_id=provider_id,
+                        )
+                for resource_id, metrics in session.items():
+                    resource = self._items.get(resource_id)
+                    if resource is not None:
+                        rollback.append((resource, consumer_id, None, provider_id))
+                        await resource.reserve_active(metrics, consumer_id=consumer_id)
+            except (Exception, asyncio.CancelledError):
+                await self._rollback_reservations(rollback)
+                raise
+            self.mark_model_started(provider_id, model_id, consumer_id)
             result = dict(admission)
             result["reserved"] = True
             result["base_requirements"] = reqs
@@ -569,12 +634,13 @@ class Resources:
         """Release one session and, when it was the last, return the base to soft tracking."""
         session = self._normalize_requirements(session_requirements)
         base = self._normalize_requirements(base_requirements)
+        model_id = self.canonical_model_id(provider_id, model_id)
         async with self._admission_guard(session, base):
             for resource_id, metrics in session.items():
                 resource = self._items.get(resource_id)
                 if resource is not None:
                     await resource.release(metrics, consumer_id=consumer_id)
-            remaining = self.mark_model_finished(provider_id, model_id)
+            remaining = self.mark_model_finished(provider_id, model_id, consumer_id)
             if remaining:
                 return
             base_id = self._base_consumer_id(provider_id, model_id)
@@ -601,6 +667,7 @@ class Resources:
         """Force-unload soft consumers that block needed resources, calling provider API."""
         reqs = requirements or {}
         keep_mid = str(keep_model_id or "").strip()
+        keep_mid = self.canonical_model_id(str(keep_provider_id or ""), keep_mid)
         all_unloaded = True
         for rid in reqs:
             res = self._items.get(rid)
@@ -770,11 +837,41 @@ class Resources:
     ) -> None:
         """Blindly reserve all requested resources for a specific consumer."""
         reqs = requirements or {}
-        for rid, need in reqs.items():
-            res = self._items.get(rid)
-            if res is None:
+        model_id = self.canonical_model_id(str(provider_id or ""), model_id or "") or None
+        rollback: list[tuple[Resource, str, str | None, str | None]] = []
+        try:
+            for rid, need in reqs.items():
+                res = self._items.get(rid)
+                if res is None:
+                    continue
+                warm = bool(model_id) and res.is_available_for_reuse(need, model_id, provider_id)
+                rollback.append((res, consumer_id, model_id if warm else None, provider_id))
+                await res.reserve_blind(need, consumer_id=consumer_id, model_id=model_id, provider_id=provider_id)
+        except (Exception, asyncio.CancelledError):
+            await self._rollback_reservations(rollback)
+            raise
+
+    async def _rollback_reservations(
+        self, reservations: list[tuple[Resource, str, str | None, str | None]],
+    ) -> None:
+        """Undo partial owned reservations before releasing the admission locks."""
+        async def release_owned() -> None:
+            """Release only amounts actually held, preserving previously warm models."""
+            for resource, consumer, model, provider in reversed(reservations):
+                held = dict(resource.consumers.get(consumer) or {})
+                if held:
+                    await resource.release(
+                        held, consumer_id=consumer, model_id=model, provider_id=provider,
+                        persistent=bool(model) and self._provider_api_type(provider, self._full_config) == "llama-cpp",
+                    )
+
+        cleanup = asyncio.create_task(release_owned())
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
                 continue
-            await res.reserve_blind(need, consumer_id=consumer_id, model_id=model_id, provider_id=provider_id)
+        cleanup.result()
 
     async def reserve_if_available(
         self,
@@ -805,26 +902,27 @@ class Resources:
     ) -> bool:
         """Atomically reserve resources for a new or matching warm model."""
         reqs = requirements or {}
+        model_id = self.canonical_model_id(str(provider_id or ""), model_id or "") or None
         async with self._admission_guard(reqs):
             acquired_slot = False
             if model_id and not self._acquire_model_slot(str(provider_id or ""), str(model_id), consumer_id):
                 return False
             acquired_slot = bool(model_id)
-            reusable = bool(model_id) and self.check_available_for_reuse(
-                reqs,
-                str(model_id),
-                str(provider_id or ""),
-            )
-            if not reusable and not self.check_available(reqs):
+            try:
+                reusable = bool(model_id) and self.check_available_for_reuse(
+                    reqs, str(model_id), str(provider_id or ""),
+                )
+                if not reusable and not self.check_available(reqs):
+                    if acquired_slot:
+                        self._release_model_slot(consumer_id)
+                    return False
+                await self.reserve_blind_for(
+                    reqs, consumer_id=consumer_id, model_id=model_id, provider_id=provider_id,
+                )
+            except (Exception, asyncio.CancelledError):
                 if acquired_slot:
                     self._release_model_slot(consumer_id)
-                return False
-            await self.reserve_blind_for(
-                reqs,
-                consumer_id=consumer_id,
-                model_id=model_id,
-                provider_id=provider_id,
-            )
+                raise
             return True
 
     async def release(self, requirements: dict[str, dict[str, int]] | None = None) -> None:
@@ -841,6 +939,7 @@ class Resources:
     ) -> None:
         """Release one reservation and optionally retain its model as loaded."""
         reqs = requirements or {}
+        model_id = self.canonical_model_id(str(provider_id or ""), model_id or "") or None
         self._release_model_slot(consumer_id)
         tracked_model_id = model_id if retain_model else None
         persistent = retain_model and self._provider_api_type(provider_id, self._full_config) == "llama-cpp"
@@ -938,7 +1037,7 @@ class Resources:
             provider = providers.get(provider_id) if isinstance(providers, dict) else None
             if not isinstance(provider, dict) or provider.get("api") != "llama-cpp":
                 continue
-            model_id = str(record.get("model_id") or "").strip()
+            model_id = self.canonical_model_id(provider_id, str(record.get("model_id") or ""), full_config)
             for model in provider.get("models") or []:
                 if not isinstance(model, dict) or str(model.get("id") or "").strip() != model_id:
                     continue
@@ -973,6 +1072,7 @@ class Resources:
                 resource_id = str(data.get("resource_id") or "").strip()
                 model_id = str(data.get("model_id") or "").strip()
                 provider_id = str(data.get("provider") or "").strip()
+                model_id = self.canonical_model_id(provider_id, model_id, full_config)
                 resource = self._items.get(resource_id)
                 if resource is None or not model_id or not provider_id:
                     continue

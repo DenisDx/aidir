@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from core.resource import Resource
@@ -40,6 +41,138 @@ class _ActivityRedis:
 
 class TestResourceReuse(unittest.IsolatedAsyncioTestCase):
     """Validate that repeated requests can reuse the same warm model."""
+
+    async def test_alias_and_id_share_admission_and_warm_resources(self) -> None:
+        """Use one slot and footprint for a configured model's alias and internal id."""
+        resources = Resources([{"id": "gpu", "type": "cuda", "limits": {"VRAM": 10}, "alive_time": 300}])
+        config = {"models": {"providers": {"p": {"api": "llama-cpp", "models": [{
+            "id": "internal", "alias": "public", "resources": {"gpu": {"VRAM": 10}},
+        }]}}}}
+        resources.set_full_config(config)
+        reqs = {"gpu": {"VRAM": 10}}
+        self.assertTrue(await resources.reserve_if_available_or_reuse(
+            reqs, consumer_id="first:worker", model_id="public", provider_id="p",
+        ))
+        self.assertFalse(await resources.reserve_if_available_or_reuse(
+            reqs, consumer_id="second:worker", model_id="internal", provider_id="p",
+        ))
+        admission = resources.evaluate_model_admission(reqs, "internal", "p")
+        self.assertEqual(admission["admission"], "concurrency")
+        self.assertEqual(admission["concurrency"]["reserved_count"], 1)
+        self.assertEqual(admission["concurrency"]["active_count"], 0)
+        self.assertEqual(admission["concurrency"]["owners"][0]["task_id"], "first")
+        await resources.release_for(reqs, consumer_id="first:worker", model_id="public", provider_id="p")
+        self.assertTrue(resources.model_is_loaded(reqs, "internal", "p"))
+        self.assertTrue(resources.check_available_for_reuse(reqs, "public", "p"))
+        self.assertTrue(await resources.reserve_if_available_or_reuse(
+            reqs, consumer_id="second:worker", model_id="internal", provider_id="p",
+        ))
+        self.assertEqual(resources.get("gpu").used["VRAM"], 10)
+        await resources.release_for(reqs, consumer_id="second:worker", model_id="internal", provider_id="p")
+
+    async def test_canceling_partial_admission_rolls_back_resources_and_slot(self) -> None:
+        """Undo both serial and parallel admissions canceled at a later resource lock."""
+        for maximum in (1, 2):
+            with self.subTest(maximum=maximum):
+                resources = Resources([
+                    {"id": rid, "type": "cuda", "limits": {"VRAM": 30}, "alive_time": 300}
+                    for rid in ("a", "b")
+                ])
+                reqs = {"a": {"VRAM": 10}, "b": {"VRAM": 10}}
+                resources.set_full_config({"models": {"providers": {"p": {"api": "ollama", "models": [{
+                    "id": "m", "resources": reqs, "maxConcurrentRequests": maximum,
+                    "sessionResources": {"a": {"VRAM": 1}, "b": {"VRAM": 1}},
+                }]}}}})
+                first_reserved = asyncio.Event()
+                first = resources.get("a")
+                first.add_soft_consumer({"VRAM": 10}, "m", "p")
+                original_reserve = first.reserve_blind
+
+                async def reserve_first(*args, **kwargs) -> None:
+                    """Signal that the first resource is held before the second blocks."""
+                    await original_reserve(*args, **kwargs)
+                    first_reserved.set()
+
+                first.reserve_blind = reserve_first
+                second = resources.get("b")
+                await second._lock.acquire()
+                if maximum == 1:
+                    pending = asyncio.create_task(resources.reserve_if_available_or_reuse(
+                        reqs, consumer_id="first:worker", model_id="m", provider_id="p",
+                    ))
+                else:
+                    pending = asyncio.create_task(resources.reserve_model_start(reqs, "m", "p", "first:worker"))
+                try:
+                    await asyncio.wait_for(first_reserved.wait(), timeout=1)
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+                finally:
+                    second._lock.release()
+                self.assertEqual(first.used["VRAM"], 0)
+                self.assertEqual(first.consumers, {})
+                self.assertEqual(second.consumers, {})
+                self.assertTrue(first.has_reusable_soft_consumer("m", {"VRAM": 10}, "p"))
+                self.assertTrue(resources.model_slot_available("p", "m"))
+                self.assertEqual(resources.model_active_count("p", "m"), 0)
+
+    async def test_reservation_error_releases_its_model_slot(self) -> None:
+        """Refuse a broken reservation explicitly without stranding later tasks."""
+        resources = Resources([{"id": "gpu", "type": "cuda", "limits": {"VRAM": 10}}])
+        resources.get("gpu").reserve_blind = AsyncMock(side_effect=RuntimeError("reservation failed"))
+        reqs = {"gpu": {"VRAM": 10}}
+        with self.assertRaisesRegex(RuntimeError, "reservation failed"):
+            await resources.reserve_if_available_or_reuse(
+                reqs, consumer_id="first:worker", model_id="m", provider_id="p",
+            )
+        self.assertTrue(resources.model_slot_available("p", "m"))
+        self.assertEqual(resources.model_admission_snapshot("p", "m")["owners"], [])
+
+    async def test_owned_server_alias_restores_canonical_warm_model(self) -> None:
+        """Restore a surviving server recorded under its public alias without double loading."""
+        resources = Resources([{"id": "gpu", "type": "cuda", "limits": {"VRAM": 10}}])
+        config = {"models": {"providers": {"p": {"api": "llama-cpp", "models": [{
+            "id": "internal", "alias": "public", "resources": {"gpu": {"VRAM": 10}},
+        }]}}}}
+        manager = SimpleNamespace(owned_records=lambda: {"p": {"model_id": "public"}})
+        resources.restore_owned_llama_cpp_consumers(config, manager)
+        resources.set_full_config(config)
+        self.assertTrue(resources.model_is_loaded({"gpu": {"VRAM": 10}}, "public", "p"))
+        self.assertEqual(resources.get("gpu").snapshot()["soft_consumers"][0]["model_id"], "internal")
+
+    async def test_canceling_multi_resource_guard_releases_earlier_locks(self) -> None:
+        """Release acquired admission locks when a later lock acquisition is canceled."""
+        resources = Resources([
+            {"id": rid, "type": "cuda", "limits": {"VRAM": 10}} for rid in ("a", "b")
+        ])
+        first_lock = resources._admission_locks.setdefault("a", asyncio.Lock())
+        second_lock = resources._admission_locks.setdefault("b", asyncio.Lock())
+        await second_lock.acquire()
+        acquired_first = asyncio.Event()
+        acquire = first_lock.acquire
+
+        async def acquire_first() -> bool:
+            """Signal ownership of the first admission lock."""
+            result = await acquire()
+            acquired_first.set()
+            return result
+
+        first_lock.acquire = acquire_first
+        pending = asyncio.create_task(resources.reserve_if_available_or_reuse(
+            {"a": {"VRAM": 5}, "b": {"VRAM": 5}},
+            consumer_id="first:worker", model_id="m", provider_id="p",
+        ))
+        try:
+            await asyncio.wait_for(acquired_first.wait(), timeout=1)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        finally:
+            second_lock.release()
+        self.assertFalse(first_lock.locked())
+        self.assertTrue(await resources.reserve_if_available_or_reuse(
+            {"a": {"VRAM": 5}}, consumer_id="second:worker", model_id="m", provider_id="p",
+        ))
 
     async def test_observed_free_memory_can_be_recovered_by_unloading_soft_consumers(self) -> None:
         """Plan an unload when observed free VRAM is low only because idle models hold it."""

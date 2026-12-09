@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+import asyncio
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -199,6 +200,45 @@ class TestOpenaixHealthAndModels(unittest.TestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json()["error"]["code"], "model_not_found")
+
+    def test_reserved_alias_slot_is_visible_and_blocks_loaded_model(self) -> None:
+        """Show the owner even before mark_running, using one identity for alias and id."""
+        core = _core()
+        model = core.config._values["models"]["providers"]["local"]["models"][0]
+        model["alias"] = "public-model"
+        core.resources.set_full_config(core.config._values)
+        task = _Task(STATUS_QUEUED, "local", "public-model", "public-model")
+        task.id = "waiting"
+        core.queue = SimpleNamespace(list_tasks=lambda: [task])
+        core.scheduler = SimpleNamespace(
+            admission_snapshot=lambda: {"runners": [], "cleanup_errors": {}},
+            defer_reason_for=lambda task_id: {"reason": "model concurrency", "since": 1.0},
+        )
+        self.assertTrue(asyncio.run(core.resources.reserve_if_available_or_reuse(
+            {}, consumer_id="owner:openaix", model_id="public-model", provider_id="local",
+        )))
+        endpoint = Endpoint_openaix({"id": "openaix", "worker": "openaix"})
+        with TestClient(endpoint.create_app(core)) as client:
+            detail = client.get("/v1/models/public-model").json()["aidir"]
+            queue_state = client.get("/v1/models/public-model/queue-state").json()
+            health = client.get("/health").json()
+        state = detail["state"]
+        self.assertEqual(state["queue"]["queued"], 1)
+        self.assertTrue(state["model_loaded"])
+        self.assertFalse(state["can_run_now"])
+        self.assertEqual(state["admission"], "concurrency")
+        self.assertEqual(state["active_count"], 0)
+        self.assertEqual(state["concurrency"]["reserved_count"], 1)
+        self.assertEqual(state["concurrency"]["model"], "org/model")
+        self.assertEqual(state["concurrency"]["owners"], [{
+            "consumer_id": "owner:openaix", "task_id": "owner", "worker_id": "openaix",
+            "reserved": True, "active": False,
+        }])
+        self.assertFalse(queue_state["can_run_now"])
+        self.assertEqual(queue_state["queued_count_total"], 1)
+        self.assertEqual(queue_state["concurrency"], state["concurrency"])
+        self.assertEqual(health["tasks"][0]["waiting"]["reason"], "model concurrency")
+        self.assertIn("scheduler", health["runtime"])
 
     def test_smart_model_reports_fallback_route(self) -> None:
         """A smart model exposes whether context identification exists and its fallback route."""

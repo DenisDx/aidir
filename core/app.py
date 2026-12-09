@@ -749,6 +749,7 @@ class Core:
         )
         return {
             "deferred": deferred,
+            "scheduler": self.scheduler.admission_snapshot() if self.scheduler is not None else {},
             "orphaned_tasks": orphaned,
             "provider_startup_errors": startup_errors,
         }

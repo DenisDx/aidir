@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass, field
 from urllib.parse import quote
 from typing import TYPE_CHECKING
 
@@ -51,6 +52,29 @@ _SMART_FALLBACK_ERROR_CODES = {
 }
 
 
+@dataclass
+class _RunReservation:
+    """Keep immutable admission identity and cleanup state across runner cancellation."""
+
+    task: Task
+    worker_id: str
+    requirements: dict[str, dict[str, int]]
+    model_id: str | None
+    provider_id: str
+    model_admission: dict | None = None
+    slot_acquired: bool = False
+    model_counted: bool = False
+    retain_model: bool = False
+    entered: bool = False
+    cleanup: asyncio.Task | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def consumer_id(self) -> str:
+        """Return the task/worker id that owns this reservation."""
+        return f"{self.task.id}:{self.worker_id}"
+
+
 class Scheduler:
     """
     Polls the priority queue and runs tasks via workers.
@@ -83,6 +107,9 @@ class Scheduler:
         self._running = False
         self._wake = asyncio.Event()
         self._active_runs: set[asyncio.Task] = set()
+        self._run_reservations: dict[asyncio.Task, _RunReservation] = {}
+        self._finishing_runs: set[asyncio.Task] = set()
+        self._cleanup_errors: dict[str, str] = {}
         self._idle = asyncio.Event()
         self._idle.set()
         # Remote candidates that refused the task, and how often the refusal was
@@ -214,6 +241,7 @@ class Scheduler:
                         continue
                     model_admission = None
                     model_slot_acquired = False
+                    model_was_loaded = False
                     model_max = 1
                     if self._resources and requested_model_id:
                         model_max, _ = self._resources.model_parallel_config(
@@ -273,6 +301,9 @@ class Scheduler:
                             task_id = await self._queue.pop_next(task_type)
                             continue
                     elif self._resources and (local_reqs or requested_model_id):
+                        model_was_loaded = bool(requested_model_id) and self._resources.check_available_for_reuse(
+                            local_reqs, requested_model_id, requested_provider_id
+                        )
                         if not self._resources.check_available(local_reqs):
                             if requested_model_id and self._resources.check_available_for_reuse(
                                 local_reqs, requested_model_id, requested_provider_id
@@ -337,12 +368,17 @@ class Scheduler:
                                     task,
                                     "the model already has the maximum number of concurrent requests",
                                 )
+                                concurrency = self._resources.model_admission_snapshot(
+                                    requested_provider_id, requested_model_id
+                                )
+                                self._deferred[task.id]["concurrency"] = concurrency
                                 self._log_deferral(
                                     task,
                                     "model_concurrency",
                                     (
                                         f"Task {task.id} delayed: model {requested_model_id} "
-                                        "already has its maximum number of concurrent requests"
+                                        "already has its maximum number of concurrent requests; "
+                                        f"concurrency={concurrency}"
                                     ),
                                 )
                             else:
@@ -354,6 +390,17 @@ class Scheduler:
                                 )
                             task_id = await self._queue.pop_next(task_type)
                             continue
+                    reservation = _RunReservation(
+                        task=task,
+                        worker_id=worker.id,
+                        requirements={rid: dict(metrics) for rid, metrics in local_reqs.items()},
+                        model_id=requested_model_id or None,
+                        provider_id=requested_provider_id,
+                        model_admission=model_admission,
+                        slot_acquired=model_slot_acquired,
+                        model_counted=model_admission is not None,
+                        retain_model=bool((model_admission or {}).get("model_loaded") or model_was_loaded),
+                    )
                     bg_task = asyncio.create_task(
                         self._run_task(
                             task,
@@ -362,10 +409,12 @@ class Scheduler:
                             resources_reserved=True,
                             model_admission=model_admission,
                             model_slot_acquired=model_slot_acquired,
+                            reservation=reservation,
                         ),
                         name=f"task:{task.id}:{worker.id}",
                     )
                     self._active_runs.add(bg_task)
+                    self._run_reservations[bg_task] = reservation
                     self._idle.clear()
                     bg_task.add_done_callback(self._on_run_done)
                     dispatched = True
@@ -435,7 +484,7 @@ class Scheduler:
 
         try:
             await asyncio.wait_for(
-                asyncio.gather(*runs, return_exceptions=True),
+                self._wait_for_runs(runs),
                 timeout=timeout or None,
             )
             elapsed = time.monotonic() - started
@@ -462,7 +511,7 @@ class Scheduler:
         log("core", "info", f"cancel_task: BEGIN task_id={task_id} timeout={timeout}s run={target_run.get_name()}")
         target_run.cancel()
         try:
-            await asyncio.wait_for(asyncio.gather(target_run, return_exceptions=True), timeout=timeout or None)
+            await asyncio.wait_for(self._wait_for_runs([target_run]), timeout=timeout or None)
             log("core", "info", f"cancel_task: SUCCESS task_id={task_id}")
         except asyncio.TimeoutError:
             log("core", "warn", f"cancel_task: TIMEOUT task_id={task_id} timeout={timeout}s")
@@ -470,11 +519,121 @@ class Scheduler:
 
     # ── Internal ─────────────────────────────────────────────────────────────
 
+    async def _wait_for_runs(self, runs: list[asyncio.Task]) -> None:
+        """Wait for selected runners and their independently shielded resource cleanup."""
+        reservations = [self._run_reservations[run] for run in runs if run in self._run_reservations]
+        await asyncio.gather(*runs, return_exceptions=True)
+        await asyncio.gather(*(reservation.finished.wait() for reservation in reservations))
+
     def _on_run_done(self, bg_task: asyncio.Task) -> None:
-        """Track completion of background worker runs."""
-        self._active_runs.discard(bg_task)
-        if not self._active_runs:
-            self._idle.set()
+        """Finish cleanup even when a runner was canceled before its first instruction."""
+        finishing = asyncio.create_task(self._finish_run(bg_task), name=f"cleanup:{bg_task.get_name()}")
+        self._finishing_runs.add(finishing)
+        finishing.add_done_callback(self._finishing_runs.discard)
+
+    async def _finish_run(self, bg_task: asyncio.Task) -> None:
+        """Release one completed runner's admission before reporting the scheduler idle."""
+        reservation = self._run_reservations[bg_task]
+        if not bg_task.cancelled():
+            error = bg_task.exception()
+            if error is not None:
+                log("system", "error", f"Runner {bg_task.get_name()} failed: {error!r}")
+        try:
+            await self._release_run(reservation)
+            if bg_task.cancelled() and not reservation.entered:
+                log("worker", "warn", f"Task {reservation.task.id} canceled before runner entry", reservation.worker_id)
+                await self._queue.mark_canceled(reservation.task)
+        except Exception as exc:
+            self._cleanup_errors[reservation.consumer_id] = str(exc)
+            log("system", "error", f"Runner cleanup failed for {reservation.consumer_id}: {exc!r}")
+        finally:
+            self._run_reservations.pop(bg_task, None)
+            self._active_runs.discard(bg_task)
+            reservation.finished.set()
+            if not self._active_runs:
+                self._idle.set()
+            self._wake.set()
+
+    async def _release_run(self, reservation: _RunReservation) -> None:
+        """Await exactly one cleanup, shielded from repeated request cancellation."""
+        if reservation.cleanup is None:
+            reservation.cleanup = asyncio.create_task(
+                self._release_run_resources(reservation),
+                name=f"release:{reservation.consumer_id}",
+            )
+        await asyncio.shield(reservation.cleanup)
+
+    async def _release_run_resources(self, reservation: _RunReservation) -> None:
+        """Release the original model and resources, independently of mutable task routing."""
+        try:
+            if self._resources:
+                if reservation.model_admission is not None and reservation.model_id and reservation.provider_id:
+                    await self._resources.release_model_session(
+                        reservation.model_admission.get("session_requirements") or {},
+                        reservation.model_id,
+                        reservation.provider_id,
+                        reservation.consumer_id,
+                        base_requirements=(
+                            reservation.model_admission.get("base_requirements") or reservation.requirements
+                        ),
+                        retain_base=reservation.retain_model,
+                    )
+                else:
+                    try:
+                        if reservation.requirements or reservation.slot_acquired:
+                            await self._resources.release_for(
+                                reservation.requirements,
+                                consumer_id=reservation.consumer_id,
+                                model_id=reservation.model_id,
+                                provider_id=reservation.provider_id,
+                                retain_model=reservation.retain_model,
+                            )
+                    finally:
+                        if reservation.model_counted and reservation.model_id and reservation.provider_id:
+                            self._resources.mark_model_finished(
+                                reservation.provider_id, reservation.model_id, reservation.consumer_id
+                            )
+        finally:
+            self._clear_remote_tracking(reservation.task.id)
+            self._clear_deferral(reservation.task.id)
+
+    def admission_snapshot(self) -> dict:
+        """Return owned model admissions, live runner identity and cleanup failures."""
+        models: dict[tuple[str, str], dict] = {}
+        if self._resources:
+            for snapshot in self._resources.model_admissions_snapshot():
+                models[(snapshot["provider"], snapshot["model"])] = snapshot
+            for reservation in self._run_reservations.values():
+                if not reservation.model_id:
+                    continue
+                snapshot = self._resources.model_admission_snapshot(reservation.provider_id, reservation.model_id)
+                models[(snapshot["provider"], snapshot["model"])] = snapshot
+            for entry in self._deferred.values():
+                provider, model = str(entry.get("provider") or ""), str(entry.get("model") or "")
+                if model:
+                    snapshot = self._resources.model_admission_snapshot(provider, model)
+                    models[(snapshot["provider"], snapshot["model"])] = snapshot
+        live_consumers = {reservation.consumer_id for reservation in self._run_reservations.values()}
+        for snapshot in models.values():
+            snapshot["orphaned_consumers"] = [
+                owner["consumer_id"] for owner in snapshot["owners"]
+                if owner["consumer_id"] not in live_consumers
+            ]
+        return {
+            "models": list(models.values()),
+            "runners": [
+                {
+                    "task_id": reservation.task.id,
+                    "worker_id": reservation.worker_id,
+                    "consumer_id": reservation.consumer_id,
+                    "entered": reservation.entered,
+                    "done": run.done(),
+                    "cleaning_up": reservation.cleanup is not None,
+                }
+                for run, reservation in self._run_reservations.items()
+            ],
+            "cleanup_errors": dict(self._cleanup_errors),
+        }
 
     def _select_worker(self, task: Task) -> "BaseWorker | None":
         """Select the worker that can serve the resolved provider route."""
@@ -575,41 +734,46 @@ class Scheduler:
         resources_reserved: bool = False,
         model_admission: dict | None = None,
         model_slot_acquired: bool = False,
+        reservation: _RunReservation | None = None,
     ) -> None:
         """Execute one task; handle timeouts and exceptions."""
-        log("worker", "info", f"Starting task {task.id}", worker.id)
-        self._clear_deferral(task.id)
-        await self._queue.mark_running(task.id, worker.id)
-        consumer_id = f"{task.id}:{worker.id}"
-        # Model id is used to track soft consumers (alive_time) after release
-        model_id: str | None = (task.payload or {}).get("model") or None
-        provider_id = self._resolve_task_provider_id(task, worker.id)
-        if provider_id:
-            task.route_provider_id = provider_id
-
-        if self._resources and reserved_reqs and not resources_reserved:
-            await self._resources.reserve_blind_for(
-                reserved_reqs,
-                consumer_id=consumer_id,
-                model_id=model_id,
-                provider_id=provider_id,
+        if reservation is None:
+            route = (task.config or {}).get("route") or {}
+            reservation = _RunReservation(
+                task=task,
+                worker_id=worker.id,
+                requirements=reserved_reqs or {},
+                model_id=route.get("resolved_model") or (task.payload or {}).get("model") or None,
+                provider_id=self._resolve_task_provider_id(task, worker.id),
+                model_admission=model_admission,
+                slot_acquired=model_slot_acquired,
+                model_counted=model_admission is not None,
             )
-
-        model_counted = bool(model_admission is not None)
-        if not model_counted and self._resources and model_id and provider_id:
-            self._resources.mark_model_started(provider_id, model_id)
-            model_counted = True
-
+        reservation.entered = True
+        consumer_id = reservation.consumer_id
+        model_id, provider_id = reservation.model_id, reservation.provider_id
         started = time.monotonic()
-        failed_local_server_start = False
 
         try:
+            log("worker", "info", f"Starting task {task.id}", worker.id)
+            self._clear_deferral(task.id)
+            await self._queue.mark_running(task.id, worker.id)
+            if provider_id:
+                task.route_provider_id = provider_id
+            if self._resources and reserved_reqs and not resources_reserved:
+                await self._resources.reserve_blind_for(
+                    reserved_reqs, consumer_id=consumer_id, model_id=model_id, provider_id=provider_id,
+                )
+            if not reservation.model_counted and self._resources and model_id and provider_id:
+                self._resources.mark_model_started(provider_id, model_id, consumer_id)
+                reservation.model_counted = True
             if await self._apply_hook_control(task):
                 return
             if self._hooks is not None and task.type == "agent":
                 await self._hooks.emit("before_llm_request", task, task.payload)
             if await self._apply_hook_control(task):
                 return
+            reservation.retain_model = True
             result: WorkerResult = await asyncio.wait_for(
                 worker.execute(task, emit_chunk=self._make_emitter(task)),
                 timeout=task.run_timeout or None,
@@ -639,7 +803,7 @@ class Scheduler:
                     return
                 if await self._fallback_smart_route_after_execution_failure(task, worker.id, err):
                     return
-                failed_local_server_start = (
+                reservation.retain_model = not (
                     self._provider_api(provider_id) == "llama-cpp"
                     and str(err.get("code") or "") in {
                         "INVALID_EXEC_CMD",
@@ -675,27 +839,7 @@ class Scheduler:
                 await self._queue.mark_failed(task, err)
 
         finally:
-            if self._resources and model_admission is not None and model_id and provider_id:
-                await self._resources.release_model_session(
-                    model_admission.get("session_requirements") or {},
-                    model_id,
-                    provider_id,
-                    consumer_id,
-                    base_requirements=model_admission.get("base_requirements") or reserved_reqs or {},
-                    retain_base=not failed_local_server_start,
-                )
-            elif self._resources and (reserved_reqs or model_slot_acquired):
-                await self._resources.release_for(
-                    reserved_reqs or {},
-                    consumer_id=consumer_id,
-                    model_id=model_id,
-                    provider_id=provider_id,
-                    retain_model=not failed_local_server_start,
-                )
-            if self._resources and model_counted and model_admission is None and model_id and provider_id:
-                self._resources.mark_model_finished(provider_id, model_id)
-            self._clear_remote_tracking(task.id)
-            self._clear_deferral(task.id)
+            await self._release_run(reservation)
 
     async def _fallback_smart_route_after_execution_failure(
         self,
@@ -970,6 +1114,7 @@ class Scheduler:
         if entry is None:
             entry = {"since": time.time()}
             self._deferred[task.id] = entry
+        entry.pop("concurrency", None)
         entry["reason"] = reason
         route = (task.config or {}).get("route") if isinstance(task.config, dict) else None
         route = route if isinstance(route, dict) else {}

@@ -781,6 +781,21 @@ default remains `1`, which is the previous single-request behaviour. Queue-state
 responses expose `admission`, `model_loaded`, `active_count`,
 `max_concurrent_requests`, `session_resources`, and `memory_slots` when known.
 
+Model details and queue-state responses also expose `concurrency`: reserved and
+active counts, the configured model ID, and the owning task/worker IDs. Aliases
+share the same admission and loaded-model identity as their configured ID.
+Reservations remain owned until cleanup finishes, including cancellation before
+worker entry and repeated cancellation during cleanup; increasing timeouts is
+not needed to release them.
+
+`/health.runtime.scheduler` reports live runners, cleanup errors, and model
+admissions. `orphaned_consumers` identifies owners without a tracked runner;
+`unowned_active_count` and `unowned_reserved_count` identify counts without an
+owner record. These are diagnostic signals, not instructions to reset counters
+while requests may still be running. `/health.tasks[].waiting` reports each
+task's current deferral reason and, for single-model concurrency waits, the slot
+owners. The WebUI system-health API includes the same scheduler snapshot.
+
 `sessionResources` is the measured headroom the next session needs, not the
 model's base footprint. A loaded model can still report `admission:
 "session_memory"` when the free VRAM left beside it is smaller than that value;

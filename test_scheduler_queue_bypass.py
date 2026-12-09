@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from core.resource_monitor import ResourceMonitor
 from core.scheduler import Scheduler
@@ -130,6 +130,168 @@ async def _wait_for_count(items: list, expected: int, timeout: float = 3.0) -> N
 
 class TestSchedulerQueueBypass(unittest.IsolatedAsyncioTestCase):
     """Verify independent work can pass a blocked queue head."""
+
+    def test_changed_deferral_drops_old_slot_owners(self) -> None:
+        """Do not show a previous admission owner after the waiting reason changes."""
+        task = _model_task("m", 0)
+        scheduler = Scheduler(queue=_Queue([task]), workers={})
+        scheduler._note_deferral(task, "model concurrency")
+        scheduler._deferred[task.id]["concurrency"] = {"owners": [{"task_id": "previous"}]}
+        scheduler._note_deferral(task, "insufficient resources")
+        self.assertNotIn("concurrency", scheduler.defer_reason_for(task.id))
+
+    async def test_prestart_cancellation_releases_admission_for_next_task(self) -> None:
+        """Cancel an admitted runner before entry and execute its successor without a timeout."""
+        first, second = _model_task("m", 0), _model_task("m", 5)
+        queue = _Queue([first, second])
+        queue.mark_canceled = AsyncMock()
+        resources = Resources([])
+        resources.set_full_config(_model_config(1))
+        worker = _Worker(asyncio.Event())
+        scheduler = Scheduler(queue=queue, workers={worker.id: worker}, resources=resources)
+        create_task = asyncio.create_task
+
+        def cancel_before_entry(coro, **kwargs) -> asyncio.Task:
+            """Cancel only the first dispatched runner before the event loop enters it."""
+            run = create_task(coro, **kwargs)
+            if kwargs.get("name") == f"task:{first.id}:{worker.id}":
+                run.cancel()
+            return run
+
+        with patch("core.scheduler.asyncio.create_task", side_effect=cancel_before_entry):
+            service = asyncio.create_task(scheduler.run())
+            try:
+                await asyncio.wait_for(worker.started.wait(), timeout=2)
+                self.assertTrue(await scheduler.wait_for_active_tasks(timeout=1))
+            finally:
+                scheduler.stop()
+                await service
+        self.assertEqual(worker.executed, [second.id])
+        queue.mark_canceled.assert_awaited_once_with(first)
+        self.assertTrue(resources.model_slot_available("p", "m"))
+        self.assertEqual(resources.model_active_count("p", "m"), 0)
+
+    async def test_running_transition_failure_does_not_leak_admission(self) -> None:
+        """Release admission if the queue fails before the worker starts."""
+        first, second = _model_task("m", 0), _model_task("m", 5)
+        queue = _Queue([first, second])
+        queue.mark_running = AsyncMock(side_effect=[RuntimeError("Redis transition failed"), None])
+        queue.mark_failed = AsyncMock()
+        resources = Resources([])
+        resources.set_full_config(_model_config(1))
+        worker = _Worker(asyncio.Event())
+        scheduler = Scheduler(queue=queue, workers={worker.id: worker}, resources=resources)
+        service = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(worker.started.wait(), timeout=2)
+            self.assertTrue(await scheduler.wait_for_active_tasks(timeout=1))
+        finally:
+            scheduler.stop()
+            await service
+        self.assertEqual(worker.executed, [second.id])
+        queue.mark_failed.assert_awaited_once()
+        self.assertTrue(resources.model_slot_available("p", "m"))
+
+    async def test_cancel_during_running_transition_releases_admission(self) -> None:
+        """Cancel a runner blocked in mark_running and let the next model request run."""
+        first, second = _model_task("m", 0), _model_task("m", 5)
+        queue = _Queue([first, second])
+        transitioning = asyncio.Event()
+
+        async def mark_running(task_id: str, worker_id: str) -> None:
+            """Block only the first task's transition until its runner is canceled."""
+            if task_id == first.id:
+                transitioning.set()
+                await asyncio.Event().wait()
+
+        queue.mark_running = mark_running
+        resources = Resources([])
+        resources.set_full_config(_model_config(1))
+        worker = _Worker(asyncio.Event())
+        scheduler = Scheduler(queue=queue, workers={worker.id: worker}, resources=resources)
+        service = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(transitioning.wait(), timeout=1)
+            self.assertTrue(await scheduler.cancel_task(first.id))
+            await asyncio.wait_for(worker.started.wait(), timeout=2)
+            self.assertTrue(await scheduler.wait_for_active_tasks(timeout=1))
+        finally:
+            scheduler.stop()
+            await service
+        self.assertEqual(worker.executed, [second.id])
+        self.assertTrue(resources.model_slot_available("p", "m"))
+
+    async def test_repeated_cancellation_cannot_interrupt_resource_cleanup(self) -> None:
+        """Keep cleanup tracked and finish its count decrement after a second cancellation."""
+        first, second = _model_task("m", 0), _model_task("m", 5)
+        queue = _Queue([first, second])
+        resources = Resources([])
+        resources.set_full_config(_model_config(1))
+        release_started, allow_release = asyncio.Event(), asyncio.Event()
+        original_release = resources.release_for
+
+        async def release_for(*args, **kwargs) -> None:
+            """Pause cleanup after slot release, as a slow activity write would."""
+            await original_release(*args, **kwargs)
+            release_started.set()
+            await allow_release.wait()
+
+        resources.release_for = release_for
+        worker = _BlockingWorker(expected_tasks=1)
+        scheduler = Scheduler(queue=queue, workers={worker.id: worker}, resources=resources)
+        service = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(worker.started.wait(), timeout=1)
+            run = next(run for run in scheduler._active_runs if first.id in run.get_name())
+            run.cancel()
+            await asyncio.wait_for(release_started.wait(), timeout=1)
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            self.assertFalse(await scheduler.wait_for_active_tasks(timeout=0.01))
+            self.assertEqual(resources.model_active_count("p", "m"), 1)
+            self.assertEqual(worker.executed, [first.id])
+            self.assertTrue(scheduler.admission_snapshot()["runners"][0]["cleaning_up"])
+            allow_release.set()
+            worker.release.set()
+            await _wait_for_count(worker.executed, 2)
+            self.assertTrue(await scheduler.wait_for_active_tasks(timeout=1))
+        finally:
+            allow_release.set()
+            worker.release.set()
+            scheduler.stop()
+            await service
+        self.assertEqual(worker.executed, [first.id, second.id])
+        self.assertEqual(resources.model_active_count("p", "m"), 0)
+        self.assertTrue(resources.model_slot_available("p", "m"))
+
+    async def test_cleanup_uses_admitted_identity_not_request_alias(self) -> None:
+        """Track the routed model even when the payload retains a smart model name."""
+        task = _model_task("m", 0)
+        task.payload["model"] = "smart-alias"
+        resources = Resources([])
+        resources.set_full_config(_model_config(1))
+        queue = _Queue([task])
+        worker = _Worker(asyncio.Event())
+
+        async def execute(task, emit_chunk=None) -> WorkerResult:
+            """Inspect the actual admitted count and mutate the route before cleanup."""
+            self.assertEqual(resources.model_active_count("p", "m"), 1)
+            self.assertEqual(resources.model_active_count("p", "smart-alias"), 0)
+            task.config["route"]["resolved_model"] = "different-model"
+            return WorkerResult(ok=True, data={})
+
+        worker.execute = execute
+        scheduler = Scheduler(queue=queue, workers={worker.id: worker}, resources=resources)
+        service = asyncio.create_task(scheduler.run())
+        try:
+            await _wait_for_count(queue.completed, 1)
+            self.assertTrue(await scheduler.wait_for_active_tasks(timeout=1))
+        finally:
+            scheduler.stop()
+            await service
+        self.assertEqual(queue.completed, [task.id])
+        self.assertEqual(resources.model_active_count("p", "m"), 0)
+        self.assertEqual(resources.model_admission_snapshot("p", "m")["owners"], [])
 
     async def test_embedding_runs_behind_resource_blocked_llama_task(self) -> None:
         """Dispatch an embedding task while a higher-priority llama task waits for VRAM."""

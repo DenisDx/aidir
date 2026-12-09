@@ -303,8 +303,12 @@ class Endpoint_openaix(Endpoint_ollama):
             "quantization": str(quantization) if quantization else "",
         }
 
-    @staticmethod
-    def _task_route_info(task: object) -> tuple[str, str, str]:
+    def _canonical_model_id(self, provider_id: str, model_id: str) -> str:
+        """Resolve monitoring identities without changing the externally requested model."""
+        model = self._find_provider_model_cfg(provider_id, model_id) or {}
+        return str(model.get("id") or model_id)
+
+    def _task_route_info(self, task: object) -> tuple[str, str, str]:
         """Return the provider, model and requested model of one live task."""
         config = getattr(task, "config", None)
         config = config if isinstance(config, dict) else {}
@@ -328,7 +332,7 @@ class Endpoint_openaix(Endpoint_ollama):
             or payload.get("model")
             or ""
         )
-        return provider_id, model_id, requested
+        return provider_id, self._canonical_model_id(provider_id, model_id), requested
 
     def _task_queue_summary(
         self,
@@ -341,6 +345,8 @@ class Endpoint_openaix(Endpoint_ollama):
         tasks = queue.list_tasks() if queue is not None and hasattr(queue, "list_tasks") else []
         by_status: dict[str, int] = {}
         by_priority: dict[str, int] = {}
+        if model_id is not None:
+            model_id = self._canonical_model_id(provider_id or "", model_id)
         for task in tasks:
             task_provider, task_model, task_requested = self._task_route_info(task)
             if provider_id is not None and task_provider != provider_id:
@@ -438,6 +444,11 @@ class Endpoint_openaix(Endpoint_ollama):
                 "run_timeout": run_timeout,
                 "queue_remaining_ms": _remaining_ms(queue_timeout, wait_ms),
                 "run_remaining_ms": _remaining_ms(run_timeout, run_ms),
+                "waiting": (
+                    self._core.scheduler.defer_reason_for(str(getattr(task, "id", "") or ""))
+                    if callable(getattr(getattr(self._core, "scheduler", None), "defer_reason_for", None))
+                    else {}
+                ),
             })
         payload.sort(key=lambda item: item.get("updated_at") or item.get("created_at") or "", reverse=True)
         return payload
@@ -484,7 +495,7 @@ class Endpoint_openaix(Endpoint_ollama):
         for entry in snapshot.get("soft_consumers") or []:
             if not isinstance(entry, dict):
                 continue
-            if str(entry.get("model_id") or "") != model_id:
+            if self._canonical_model_id(provider_id, str(entry.get("model_id") or "")) != model_id:
                 continue
             entry_provider = str(entry.get("provider_id") or "")
             if entry_provider and entry_provider != provider_id:
@@ -592,7 +603,7 @@ class Endpoint_openaix(Endpoint_ollama):
             # memory cost (``session_memory``); that is a real refusal.
             resource_ready = True
             resource_ready_after_unload = True
-            if admission_value == "session_memory":
+            if admission_value in {"session_memory", "concurrency"}:
                 can_run_now = False
             else:
                 can_run_now = active_count < max_concurrent
@@ -616,6 +627,7 @@ class Endpoint_openaix(Endpoint_ollama):
                 "active_count": int(admission.get("active_count") or 0),
                 "max_concurrent_requests": int(admission.get("max_concurrent_requests") or 1),
                 "session_resources": admission.get("session_resources") or {},
+                "concurrency": admission.get("concurrency") or {},
                 "queue": queue,
             },
         }
@@ -1001,6 +1013,10 @@ class Endpoint_openaix(Endpoint_ollama):
         reader = getattr(self._core, "get_runtime_status", None)
         if callable(reader):
             runtime = reader()
+        scheduler = getattr(self._core, "scheduler", None)
+        if callable(getattr(scheduler, "admission_snapshot", None)):
+            runtime = dict(runtime)
+            runtime["scheduler"] = scheduler.admission_snapshot()
         tasks_cfg = self._config_get("tasks") or {}
         if isinstance(tasks_cfg, dict):
             runtime = dict(runtime)
@@ -2960,6 +2976,7 @@ class Endpoint_openaix(Endpoint_ollama):
             payload.update(
                 {
                     "active_count": admission.get("active_count", 0),
+                    "concurrency": admission.get("concurrency") or {},
                     "max_concurrent_requests": admission.get("max_concurrent_requests", 1),
                     "session_resources": admission.get("session_resources") or {},
                     "model_loaded": bool(admission.get("model_loaded")),
