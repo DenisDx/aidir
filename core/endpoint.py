@@ -6,15 +6,21 @@ import hmac
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from core import log
+from core.task import STATUS_COMPLETED, STATUS_FAILED
+from core.upstream_response import sse_data
 
 if TYPE_CHECKING:
     from core.app import Core
+
+
+class ClientDisconnectedResponse(Response):
+    """Internal placeholder when no client remains to receive a response."""
 
 
 class BaseEndpoint(ABC):
@@ -197,6 +203,125 @@ class BaseEndpoint(ABC):
             except asyncio.TimeoutError:
                 continue
         return None
+
+    async def _response_until_disconnect(self, request: Request, task, response: Awaitable[Response]) -> Response:
+        """Wait for an HTTP response or cancel its task when the client disconnects."""
+        async def wait_for_disconnect() -> None:
+            """Consume ASGI messages until the client disconnects."""
+            while (await request.receive()).get("type") != "http.disconnect":
+                pass
+
+        response_waiter = asyncio.ensure_future(response)
+        disconnect_waiter = asyncio.create_task(wait_for_disconnect())
+        handed_off = False
+        try:
+            done, _ = await asyncio.wait(
+                (response_waiter, disconnect_waiter), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_waiter in done:
+                disconnect_waiter.result()
+                if response_waiter.done() and not response_waiter.cancelled():
+                    completed_response = response_waiter.result()
+                    if isinstance(completed_response, StreamingResponse):
+                        await completed_response.body_iterator.aclose()
+                return ClientDisconnectedResponse(status_code=499)
+            result = response_waiter.result()
+            handed_off = True
+            return result
+        finally:
+            for waiter in (response_waiter, disconnect_waiter):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(response_waiter, disconnect_waiter, return_exceptions=True)
+            if not handed_off:
+                await self._core.terminate_task(task.id)
+
+    @staticmethod
+    def _is_stream_terminal_event(
+        protocol: str, chunk: bytes, finished_choices: set[int], expected_choices: int,
+    ) -> bool:
+        """Identify a protocol's successful final event without changing its bytes."""
+        if protocol == "ollama":
+            raw = chunk.strip()
+        else:
+            raw = sse_data(chunk)
+            if raw is None:
+                return False
+            if protocol == "openai" and raw.strip() == b"[DONE]":
+                return True
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        if protocol == "ollama":
+            return data.get("done") is True
+        if protocol == "anthropic":
+            delta = data.get("delta")
+            return data.get("type") == "message_stop" or (
+                data.get("type") == "message_delta"
+                and isinstance(delta, dict)
+                and delta.get("stop_reason") is not None
+            )
+        if protocol == "openai":
+            choices = data.get("choices")
+            if isinstance(choices, list):
+                for choice in choices:
+                    if not isinstance(choice, dict) or choice.get("finish_reason") is None:
+                        continue
+                    index = choice.get("index", 0)
+                    if isinstance(index, int) and index >= 0:
+                        finished_choices.add(index)
+                return len(finished_choices) >= expected_choices
+        return False
+
+    async def _completion_safe_stream(
+        self, task, stream: AsyncGenerator[bytes, None], protocol: str, expected_choices: int = 1,
+    ) -> AsyncGenerator[bytes, None]:
+        """Delay success events until task finalization while preserving disconnect cancellation."""
+        finished_choices: set[int] = set()
+        audit_log = getattr(self._core, "audit_log", None)
+        audit_context = getattr(task, "_audit_client_context", None)
+        spool = audit_log.open_body_spool() if audit_log is not None and isinstance(audit_context, dict) else None
+        content_type = "application/x-ndjson" if protocol == "ollama" else "text/event-stream"
+        try:
+            async for chunk in stream:
+                if self._is_stream_terminal_event(protocol, chunk, finished_choices, expected_choices):
+                    if not task._done_event.is_set():
+                        timeout_phase = await self._wait_for_task_terminal(task)
+                        if timeout_phase is not None:
+                            continue
+                    error_terminator = (
+                        protocol == "openai"
+                        and sse_data(chunk) == b"[DONE]"
+                        and task.status == STATUS_FAILED
+                    )
+                    if task.status != STATUS_COMPLETED and not error_terminator:
+                        continue
+                if spool is not None:
+                    spool.write(chunk)
+                yield chunk
+        finally:
+            try:
+                await stream.aclose()
+            finally:
+                if spool is not None:
+                    try:
+                        event = audit_log.finalize_body_spool(
+                            "client_response", spool, content_type=content_type,
+                            task_id=task.id, request_id=audit_context["request_id"],
+                            protocol=audit_context["protocol"], endpoint=audit_context["endpoint"],
+                            worker_id=task.worker_id,
+                            http={"status_code": 200, "content_type": content_type},
+                            terminal_status=task.status,
+                        )
+                        queue = getattr(self._core, "queue", None)
+                        reconcile = getattr(queue, "record_client_response_reconciliation", None)
+                        if callable(reconcile):
+                            reconcile(task, event["event_id"])
+                    except Exception as exc:
+                        log("audit", "error", f"Failed to audit {protocol} stream response task={task.id}: {exc}", self.id)
 
     async def _terminate_task_on_timeout(self, task) -> None:
         """Terminate a live task through Core when available, otherwise mark it canceled."""

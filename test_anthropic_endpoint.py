@@ -77,8 +77,7 @@ class _Core:
         if task.stream and self._stream_chunks is not None:
             for chunk in self._stream_chunks:
                 task._chunk_queue.put_nowait(chunk)
-        else:
-            task._done_event.set()
+        task._done_event.set()
         task._chunk_queue.put_nowait(None)
 
 

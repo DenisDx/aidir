@@ -1009,6 +1009,12 @@ the request is sent upstream. Labels are trimmed to 64 printable characters.
 
 For direct chat calls with matching client and executor protocols (OpenAI/OpenAI or Ollama/Ollama), aidir returns the executor's original response body and content type. Streaming preserves the original SSE or NDJSON events, including reasoning, unknown fields, IDs, timestamps, multiple choices, usage details, and stream terminators. Reasoning is not substituted for an empty answer.
 
+For OpenAI, Ollama, and Anthropic streams, the final success event is delivered
+only after the task reaches its terminal state. This prevents a client closing
+after a complete response from canceling the still-finalizing task; disconnects
+before the final event continue to cancel active work. A disconnect while waiting
+for the first response also cancels queued or running chat and embedding tasks.
+
 Two exceptions apply:
 
 - **Internal multistep tool execution:** intermediate model/tool turns remain inside aidir. Only the final answer is returned, with reasoning fields removed after an internal tool actually executes. Usage statistics and other final-response fields remain available. Streaming may be synthesized from the final synchronous tool-loop response.
@@ -1017,6 +1023,10 @@ Two exceptions apply:
 Caller-owned tool definitions do not trigger aidir's internal tool loop and retain native streaming.
 
 Completed, error-free OpenAI SSE chat responses are displayed in audit logs as one reconstructed final JSON completion with `body_format: "sse"` and `sse_chunk_count`. The audit assembler joins content, reasoning, tool-call arguments, choices, finish reasons, usage, and compatible fields from all chunks. Comments and `[DONE]` are not counted. A stream that cannot be unambiguously assembled, or is malformed, incomplete, failed, or error-bearing, remains one raw string for diagnosis. This audit-only normalization does not change client delivery; large SSE bodies also retain an original body-file link.
+
+Stream audit records include events handed to the HTTP response, even if the
+client closes immediately afterward; a held final event is not recorded. They
+cannot prove that bytes reached the client over the network.
 
 MCP endpoint: `http://HOST:${MCP_ENDPOINT_PORT}`
 

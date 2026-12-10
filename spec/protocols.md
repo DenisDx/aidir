@@ -120,6 +120,9 @@ worker adds both headers to the upstream request.
 
 The endpoint waits for the **first chunk** before opening the response, so a failure
 before any output keeps a meaningful HTTP status.
+If the HTTP client disconnects while a chat or embedding task is waiting for its
+response, the queued or running task is canceled. Stream disconnects after output
+starts cancel unfinished work as well.
 
 Once streaming has begun:
 

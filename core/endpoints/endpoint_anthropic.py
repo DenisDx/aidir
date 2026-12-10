@@ -172,9 +172,9 @@ class Endpoint_anthropic(Endpoint_openaix):
             return self._messages_error_response(request, status_code=503, code=getattr(exc, "code", "QUEUE_ERROR"), message=str(exc), task_id=task.id)
 
         if stream:
-            return await self._messages_streaming_response(task, body)
+            return await self._response_until_disconnect(request, task, self._messages_streaming_response(task, body))
 
-        response = await self._messages_sync_response(task, body)
+        response = await self._response_until_disconnect(request, task, self._messages_sync_response(task, body))
         self._audit_client_response(task, response)
         log(
             "http",
@@ -333,12 +333,16 @@ class Endpoint_anthropic(Endpoint_openaix):
                     self._audit_client_response(task, response)
                     return response
                 return StreamingResponse(
-                    self._messages_stream_response(task, request_body),
+                    self._completion_safe_stream(
+                        task, self._messages_stream_response(task, request_body), "anthropic",
+                    ),
                     media_type="text/event-stream",
                 )
 
             return StreamingResponse(
-                self._messages_stream_response(task, request_body, first_chunk=chunk),
+                self._completion_safe_stream(
+                    task, self._messages_stream_response(task, request_body, first_chunk=chunk), "anthropic",
+                ),
                 headers={
                     "content-type": chunk.content_type
                     if isinstance(chunk, UpstreamChunk) and chunk.protocol == "anthropic"
@@ -358,9 +362,6 @@ class Endpoint_anthropic(Endpoint_openaix):
             message_id=f"msg_{task.id}",
             include_thinking=isinstance(request_body.get("thinking"), dict),
         )
-        audit_log = getattr(self._core, "audit_log", None)
-        audit_context = getattr(task, "_audit_client_context", None)
-        spool = audit_log.open_body_spool() if audit_log is not None and isinstance(audit_context, dict) else None
         saw_native = False
         try:
             pending = [first_chunk] if first_chunk is not None else []
@@ -375,8 +376,6 @@ class Endpoint_anthropic(Endpoint_openaix):
                         await self._terminate_task_on_timeout(task)
                         encoded = sse_event_bytes(messages_error_payload("timeout_error", "Request timed out"))
                         yield encoded
-                        if spool is not None:
-                            spool.write(encoded)
                         return
                     try:
                         wait_timeout = 1.0 if remaining is None else max(0.01, min(remaining, 1.0))
@@ -397,44 +396,21 @@ class Endpoint_anthropic(Endpoint_openaix):
                             messages_error_payload(error_type, str(error.get("message") or "Request failed"))
                         )
                         yield encoded
-                        if spool is not None:
-                            spool.write(encoded)
                     break
 
                 raw = original_chunk(chunk, "anthropic")
                 if raw is not None:
                     saw_native = True
                     yield raw
-                    if spool is not None:
-                        spool.write(raw)
                     continue
                 events = encoder.feed(chunk)
                 for event in events:
                     encoded = sse_event_bytes(event)
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
 
             if not saw_native:
                 for event in encoder.finish():
                     encoded = sse_event_bytes(event)
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
         finally:
-            if spool is not None:
-                try:
-                    event = audit_log.finalize_body_spool(
-                        "client_response", spool, content_type="text/event-stream",
-                        task_id=task.id, request_id=audit_context["request_id"], protocol=audit_context["protocol"],
-                        endpoint=audit_context["endpoint"], worker_id=task.worker_id,
-                        http={"status_code": 200, "content_type": "text/event-stream"},
-                        terminal_status=task.status,
-                    )
-                    queue = getattr(self._core, "queue", None)
-                    reconcile = getattr(queue, "record_client_response_reconciliation", None)
-                    if callable(reconcile):
-                        reconcile(task, event["event_id"])
-                except Exception as exc:
-                    log("audit", "error", f"Failed to audit Anthropic stream response task={task.id}: {exc}", self.id)
             asyncio.create_task(self._core.delete_task(task.id))

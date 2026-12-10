@@ -606,6 +606,10 @@ assembled stays one raw string.
 **Client delivery is never affected.** A large SSE body also keeps a link to its
 original body file.
 
+Stream audit bodies include events handed to the HTTP response, including the last
+event before an immediate disconnect, but exclude terminal events still held by
+the completion guard. They do not prove network delivery to the client.
+
 ### 7.5 The secret scrubbing
 
 The metadata envelope is scrubbed: a value whose key is in the secret set becomes

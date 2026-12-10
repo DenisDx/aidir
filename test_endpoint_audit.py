@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import hashlib
+import itertools
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -13,7 +14,9 @@ from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse
 
 from core.audit_log import AuditLog
+from core.endpoint import ClientDisconnectedResponse
 from core.endpoints.endpoint_mcp import Endpoint_mcp
+from core.endpoints.endpoint_anthropic import Endpoint_anthropic
 from core.endpoints.endpoint_ollama import Endpoint_ollama
 from core.endpoints.endpoint_openaix import Endpoint_openaix
 from core.task import STATUS_COMPLETED
@@ -210,6 +213,7 @@ class EndpointAuditTests(unittest.TestCase):
             endpoint._core = core
             task = Task_agent(payload={"model": "example"}, stream=True, external=True)
             task.status = STATUS_COMPLETED
+            task._done_event.set()
             task._audit_client_context = {
                 "request_id": "request-stream-1",
                 "protocol": "ollama",
@@ -221,7 +225,8 @@ class EndpointAuditTests(unittest.TestCase):
                 await task._chunk_queue.put({"message": {"role": "assistant", "content": "hel"}, "done": False})
                 await task._chunk_queue.put({"message": {"role": "assistant", "content": "lo"}, "done": True})
                 await task._chunk_queue.put(None)
-                return b"".join([chunk async for chunk in endpoint._stream_response(task)])
+                stream = endpoint._completion_safe_stream(task, endpoint._stream_response(task), "ollama")
+                return b"".join([chunk async for chunk in stream])
 
             delivered = asyncio.run(consume_stream())
             journal = next(core.audit_log.directory.glob("raw_client_responses-*.jsonl"))
@@ -241,6 +246,7 @@ class EndpointAuditTests(unittest.TestCase):
             endpoint._core = core
             task = Task_agent(payload={"model": "example"}, stream=True, external=True)
             task.status = STATUS_COMPLETED
+            task._done_event.set()
             task._audit_client_context = {
                 "request_id": "request-openai-stream-1",
                 "protocol": "openai",
@@ -252,7 +258,8 @@ class EndpointAuditTests(unittest.TestCase):
                 """Yield one deterministic OpenAI stream chunk and its terminal marker."""
                 await task._chunk_queue.put({"message": {"role": "assistant", "content": "hello"}, "done": True})
                 await task._chunk_queue.put(None)
-                return b"".join([chunk async for chunk in endpoint._openai_stream_response(task, request_body)])
+                stream = endpoint._completion_safe_stream(task, endpoint._openai_stream_response(task, request_body), "openai")
+                return b"".join([chunk async for chunk in stream])
 
             delivered = asyncio.run(consume_stream())
             journal = next(core.audit_log.directory.glob("raw_client_responses-*.jsonl"))
@@ -291,6 +298,7 @@ class EndpointAuditTests(unittest.TestCase):
             endpoint._core = core
             task = Task_agent(payload={"model": "example"}, stream=True)
             task.status = STATUS_COMPLETED
+            task._done_event.set()
             task._audit_client_context = {
                 "request_id": "native-sse",
                 "protocol": "openai",
@@ -302,7 +310,8 @@ class EndpointAuditTests(unittest.TestCase):
                 for raw in events:
                     await task._chunk_queue.put(UpstreamChunk({}, protocol="openai", raw=raw, content_type="text/event-stream", original=None))
                 await task._chunk_queue.put(None)
-                return b"".join([chunk async for chunk in endpoint._openai_stream_response(task, {})])
+                stream = endpoint._completion_safe_stream(task, endpoint._openai_stream_response(task, {}), "openai")
+                return b"".join([chunk async for chunk in stream])
 
             delivered = asyncio.run(consume_stream())
             self.assertEqual(delivered, b"".join(events))
@@ -319,6 +328,103 @@ class EndpointAuditTests(unittest.TestCase):
             self.assertEqual(event["sse_chunk_count"], len(payloads))
             self.assertEqual(event["body_sha256"], hashlib.sha256(delivered).hexdigest())
             self.assertEqual(event["body_bytes"], len(delivered))
+
+    def test_stream_audit_includes_last_yield_but_not_held_terminal_event(self) -> None:
+        """Record handed-off bytes even on immediate close, excluding held events."""
+        cases = (
+            ("openai", Endpoint_openaix({"id": "test"}), b'data: {"choices":[{"finish_reason":null}]}\n\n',
+             b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'),
+            ("ollama", Endpoint_ollama({"id": "test"}), b'{"done":false}\n', b'{"done":true}\n'),
+            ("anthropic", Endpoint_anthropic({"id": "test"}),
+             b'event: ping\ndata: {"type":"ping"}\n\n',
+             b'event: message_stop\ndata: {"type":"message_stop"}\n\n'),
+        )
+        for (protocol, endpoint, progress, terminal), hold_terminal in itertools.product(cases, (False, True)):
+            with self.subTest(protocol=protocol, hold_terminal=hold_terminal), tempfile.TemporaryDirectory() as directory:
+                core = _Core(AuditLog(directory))
+                endpoint._core = core
+                task = Task_agent(payload={"model": "example"}, stream=True)
+                task._audit_client_context = {"request_id": "test", "protocol": protocol, "endpoint": "/test"}
+
+                async def consume_then_close() -> bytes:
+                    """Close after one yielded event while the terminal event is held."""
+                    content_type = "application/x-ndjson" if protocol == "ollama" else "text/event-stream"
+                    first = UpstreamChunk({}, protocol=protocol, raw=progress, content_type=content_type, original={})
+                    last = UpstreamChunk({}, protocol=protocol, raw=terminal, content_type=content_type, original={})
+                    await task._chunk_queue.put(last)
+                    if protocol == "openai":
+                        inner = endpoint._openai_stream_response(task, {}, first_chunk=first)
+                    elif protocol == "ollama":
+                        inner = endpoint._stream_response(task, first_chunk=first)
+                    else:
+                        inner = endpoint._messages_stream_response(task, {}, first_chunk=first)
+                    stream = endpoint._completion_safe_stream(task, inner, protocol)
+                    delivered = await anext(stream)
+                    if not hold_terminal:
+                        await stream.aclose()
+                        return delivered
+                    pending = asyncio.create_task(anext(stream))
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(pending), 0.02)
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+                    return delivered
+
+                delivered = asyncio.run(consume_then_close())
+                journal = next(core.audit_log.directory.glob("raw_client_responses-*.jsonl"))
+                event = json.loads(journal.read_text())
+                self.assertEqual(delivered, progress)
+                self.assertEqual(event["body_bytes"], len(progress))
+                self.assertEqual(event["body_sha256"], hashlib.sha256(progress).hexdigest())
+
+    def test_stream_audit_includes_immediately_closed_terminal_event(self) -> None:
+        """Record the final event even when the response iterator closes immediately."""
+        cases = (
+            ("openai", Endpoint_openaix({"id": "test"}), b"data: [DONE]\n\n"),
+            ("ollama", Endpoint_ollama({"id": "test"}), b'{"done":true}\n'),
+            ("anthropic", Endpoint_anthropic({"id": "test"}), b'event: message_stop\ndata: {"type":"message_stop"}\n\n'),
+        )
+        for protocol, endpoint, terminal in cases:
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as directory:
+                core = _Core(AuditLog(directory))
+                endpoint._core = core
+                task = Task_agent(payload={"model": "example"}, stream=True)
+                task.status = STATUS_COMPLETED
+                task._done_event.set()
+                task._audit_client_context = {"request_id": "test", "protocol": protocol, "endpoint": "/test"}
+
+                async def consume_then_close() -> bytes:
+                    """Yield a final native frame and immediately close the stream."""
+                    content_type = "application/x-ndjson" if protocol == "ollama" else "text/event-stream"
+                    chunk = UpstreamChunk({}, protocol=protocol, raw=terminal, content_type=content_type, original={})
+                    if protocol == "openai":
+                        inner = endpoint._openai_stream_response(task, {}, first_chunk=chunk)
+                    elif protocol == "ollama":
+                        inner = endpoint._stream_response(task, first_chunk=chunk)
+                    else:
+                        inner = endpoint._messages_stream_response(task, {}, first_chunk=chunk)
+                    stream = endpoint._completion_safe_stream(task, inner, protocol)
+                    result = await anext(stream)
+                    await stream.aclose()
+                    return result
+
+                self.assertEqual(asyncio.run(consume_then_close()), terminal)
+                journal = next(core.audit_log.directory.glob("raw_client_responses-*.jsonl"))
+                event = json.loads(journal.read_text())
+                self.assertEqual(event["body_bytes"], len(terminal))
+                self.assertEqual(event["body_sha256"], hashlib.sha256(terminal).hexdigest())
+
+    def test_disconnect_placeholder_is_not_recorded_as_client_response(self) -> None:
+        """Do not audit an internal placeholder as a response delivered to a client."""
+        with tempfile.TemporaryDirectory() as directory:
+            core = _Core(AuditLog(directory))
+            endpoint = Endpoint_openaix({"id": "test"})
+            endpoint._core = core
+            task = Task_agent(payload={"model": "example"}, stream=False)
+            task._audit_client_context = {"request_id": "test", "protocol": "openai", "endpoint": "/test"}
+            endpoint._audit_client_response(task, ClientDisconnectedResponse(status_code=499))
+            self.assertFalse(list(core.audit_log.directory.glob("raw_client_responses-*.jsonl")))
 
 
 class UpstreamAuditCancellationTests(unittest.IsolatedAsyncioTestCase):

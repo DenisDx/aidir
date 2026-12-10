@@ -25,7 +25,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from core.endpoint import BaseEndpoint
+from core.endpoint import BaseEndpoint, ClientDisconnectedResponse
 from core.error_logging import attach_request_id_middleware, get_or_create_request_id, log_exception
 from core.opencode_session import OpenCodeSessionError, OpenCodeSessionStore
 from core.request_limits import RequestBodyLimitMiddleware
@@ -194,8 +194,8 @@ class Endpoint_ollama(BaseEndpoint):
             )
 
         if stream:
-            return await self._streaming_response(task)
-        response = await self._sync_response(task)
+            return await self._response_until_disconnect(request, task, self._streaming_response(task))
+        response = await self._response_until_disconnect(request, task, self._sync_response(task))
         self._audit_client_response(task, response)
         return response
 
@@ -242,7 +242,7 @@ class Endpoint_ollama(BaseEndpoint):
         """Record a completed non-streaming client response without changing delivery."""
         audit_log = getattr(self._core, "audit_log", None)
         context = getattr(task, "_audit_client_context", None)
-        if audit_log is None or not isinstance(context, dict):
+        if audit_log is None or not isinstance(context, dict) or isinstance(response, ClientDisconnectedResponse):
             return
         try:
             audit_log.record_body_event(
@@ -1318,7 +1318,7 @@ class Endpoint_ollama(BaseEndpoint):
                 self._audit_client_response(task, response)
                 return response
             return StreamingResponse(
-                self._stream_response(task, first_chunk=chunk),
+                self._completion_safe_stream(task, self._stream_response(task, first_chunk=chunk), "ollama"),
                 headers={"content-type": chunk.content_type if isinstance(chunk, UpstreamChunk) and chunk.protocol == "ollama" else "application/x-ndjson"},
             )
 
@@ -1334,16 +1334,11 @@ class Endpoint_ollama(BaseEndpoint):
 
     async def _stream_response(self, task: Task_agent, first_chunk: dict | None = None) -> AsyncGenerator[bytes, None]:
         """Read chunks from task queue and yield as NDJSON lines."""
-        audit_log = getattr(self._core, "audit_log", None)
-        audit_context = getattr(task, "_audit_client_context", None)
-        spool = audit_log.open_body_spool() if audit_log is not None and isinstance(audit_context, dict) else None
         try:
             if first_chunk is not None:
                 encoded = self._encode_ollama_chunk(first_chunk)
                 if encoded is not None:
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
             while True:
                 if task.status == STATUS_COMPLETED and task._chunk_queue.empty():
                     break
@@ -1355,8 +1350,6 @@ class Endpoint_ollama(BaseEndpoint):
                         "done": True,
                     }) + "\n").encode()
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
                     break
 
                 try:
@@ -1373,29 +1366,10 @@ class Endpoint_ollama(BaseEndpoint):
                         else:
                             encoded = (json.dumps(upstream_error_payload(error_payload)) + "\n").encode()
                         yield encoded
-                        if spool is not None:
-                            spool.write(encoded)
                     break
 
                 encoded = self._encode_ollama_chunk(chunk)
                 if encoded is not None:
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
         finally:
-            if spool is not None:
-                try:
-                    event = audit_log.finalize_body_spool(
-                        "client_response", spool, content_type="application/x-ndjson",
-                        task_id=task.id, request_id=audit_context["request_id"], protocol=audit_context["protocol"],
-                        endpoint=audit_context["endpoint"], worker_id=task.worker_id,
-                        http={"status_code": 200, "content_type": "application/x-ndjson"},
-                        terminal_status=task.status,
-                    )
-                    queue = getattr(self._core, "queue", None)
-                    reconcile = getattr(queue, "record_client_response_reconciliation", None)
-                    if callable(reconcile):
-                        reconcile(task, event["event_id"])
-                except Exception as exc:
-                    log("audit", "error", f"Failed to audit stream response task={task.id}: {exc}", self.id)
             asyncio.create_task(self._core.delete_task(task.id))

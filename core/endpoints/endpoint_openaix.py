@@ -1563,8 +1563,8 @@ class Endpoint_openaix(Endpoint_ollama):
             )
 
         if stream:
-            return await self._streaming_response(task)
-        response = await self._sync_response(task)
+            return await self._response_until_disconnect(request, task, self._streaming_response(task))
+        response = await self._response_until_disconnect(request, task, self._sync_response(task))
         self._audit_client_response(task, response)
         log(
             "http",
@@ -1653,9 +1653,9 @@ class Endpoint_openaix(Endpoint_ollama):
             )
 
         if stream:
-            return await self._openai_streaming_response(task, body)
+            return await self._response_until_disconnect(request, task, self._openai_streaming_response(task, body))
 
-        response = await self._openai_sync_response(task, body)
+        response = await self._response_until_disconnect(request, task, self._openai_sync_response(task, body))
         self._audit_client_response(task, response)
         return response
 
@@ -1770,9 +1770,9 @@ class Endpoint_openaix(Endpoint_ollama):
             )
 
         if protocol == "ollama":
-            response = await self._sync_response(task)
+            response = await self._response_until_disconnect(request, task, self._sync_response(task))
         else:
-            response = await self._openai_embed_sync_response(task, body)
+            response = await self._response_until_disconnect(request, task, self._openai_embed_sync_response(task, body))
         self._audit_client_response(task, response)
         return response
 
@@ -2363,9 +2363,6 @@ class Endpoint_openaix(Endpoint_ollama):
         first_chunk: dict | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """Stream OpenAI-compatible SSE chunks converted from Ollama chunks."""
-        audit_log = getattr(self._core, "audit_log", None)
-        audit_context = getattr(task, "_audit_client_context", None)
-        spool = audit_log.open_body_spool() if audit_log is not None and isinstance(audit_context, dict) else None
         passthrough = False
         try:
             if first_chunk is not None:
@@ -2373,8 +2370,6 @@ class Endpoint_openaix(Endpoint_ollama):
                 encoded = self._encode_openai_chunk(first_chunk, task.id, request_body)
                 if encoded is not None:
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
             while True:
                 if task.status == STATUS_COMPLETED and task._chunk_queue.empty():
                     break
@@ -2388,8 +2383,6 @@ class Endpoint_openaix(Endpoint_ollama):
                     )
                     encoded = f"data: {json.dumps(err)}\n\n".encode()
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
                     break
 
                 try:
@@ -2410,42 +2403,23 @@ class Endpoint_openaix(Endpoint_ollama):
                             err = upstream_error_payload(error_payload)
                         encoded = f"data: {json.dumps(err)}\n\n".encode()
                         yield encoded
-                        if spool is not None:
-                            spool.write(encoded)
                     break
 
                 passthrough = passthrough or original_chunk(chunk, "openai") is not None
                 encoded = self._encode_openai_chunk(chunk, task.id, request_body)
                 if encoded is not None:
                     yield encoded
-                    if spool is not None:
-                        spool.write(encoded)
 
             if not passthrough:
                 encoded = b"data: [DONE]\n\n"
                 yield encoded
-                if spool is not None:
-                    spool.write(encoded)
         finally:
-            if spool is not None:
-                try:
-                    event = audit_log.finalize_body_spool(
-                        "client_response", spool, content_type="text/event-stream",
-                        task_id=task.id, request_id=audit_context["request_id"], protocol=audit_context["protocol"],
-                        endpoint=audit_context["endpoint"], worker_id=task.worker_id,
-                        http={"status_code": 200, "content_type": "text/event-stream"},
-                        terminal_status=task.status,
-                    )
-                    queue = getattr(self._core, "queue", None)
-                    reconcile = getattr(queue, "record_client_response_reconciliation", None)
-                    if callable(reconcile):
-                        reconcile(task, event["event_id"])
-                except Exception as exc:
-                    log("audit", "error", f"Failed to audit OpenAI stream response task={task.id}: {exc}", self.id)
             asyncio.create_task(self._core.delete_task(task.id))
 
     async def _openai_streaming_response(self, task, request_body: dict) -> Response:
         """Open SSE only after the first chunk, preserving HTTP errors before output starts."""
+        requested_choices = request_body.get("n")
+        expected_choices = requested_choices if isinstance(requested_choices, int) and requested_choices > 0 else 1
         while True:
             _, remaining = self._task_timeout_phase(task)
             if remaining is not None and remaining <= 0:
@@ -2470,12 +2444,17 @@ class Endpoint_openaix(Endpoint_ollama):
                     self._audit_client_response(task, response)
                     return response
                 return StreamingResponse(
-                    self._openai_stream_response(task, request_body),
+                    self._completion_safe_stream(
+                        task, self._openai_stream_response(task, request_body), "openai", expected_choices,
+                    ),
                     media_type="text/event-stream",
                 )
 
             return StreamingResponse(
-                self._openai_stream_response(task, request_body, first_chunk=chunk),
+                self._completion_safe_stream(
+                    task, self._openai_stream_response(task, request_body, first_chunk=chunk), "openai",
+                    expected_choices,
+                ),
                 headers={"content-type": chunk.content_type if isinstance(chunk, UpstreamChunk) and chunk.protocol == "openai" else "text/event-stream"},
             )
 
